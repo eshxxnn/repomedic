@@ -753,3 +753,23 @@ answers. Each case lives in its own workspace folder with its own git history, w
 
 Interview angle: *the answer key exists only after the run, its author never sees the results, and
 git history proves both. That's the difference between a benchmark and a demo.*
+
+## Making the evaluation hands-off: judges, replay, `auto` (2026-11-15)
+The first harness needed a person for the answer key and for every "same bug? real bug?" call. The
+owner asked to automate that (items 1–3 of the proposal):
+
+1. **Independent judges** (in `repomedic-eval`, subscription `claude -p`, same lock-down as the
+   scanner). The key judge sees one commit plus the rules, never results. The match judge sees the
+   known bug, its fix and one finding's claim, but not whether it was Proven. The triage judge sees
+   the claim and the function then and now. Every decision is saved with the model and a prompt hash.
+   A random sample goes to a person, and the agreement rate is printed on the scoreboard.
+2. **`rmeval auto`**: the whole pipeline in one command, skipping finished steps, waiting out usage
+   limits and resuming.
+3. **Replay** (the strongest evidence, D61): RepoMedic can now re-run a finding's saved experiment,
+   unchanged, against another version of the code. If the bug input behaves correctly on the
+   maintainers' fix commit, the finding *is* that bug, and no judge is needed. To build it, the
+   sandbox-execution code was extracted from `verify_finding` into `run_experiment()`. All 163 tests
+   pass with Docker, including 3 new replay tests (fixed / still buggy / unsound control / file gone).
+
+Interview angle: *rank evidence by strength. Mechanical re-execution beats a model judge, and a model
+judge is only trusted alongside a measured human agreement rate.*

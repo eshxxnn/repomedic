@@ -698,6 +698,94 @@ def _setup_failure(is_py: bool, report: dict | None, res) -> str | None:
     return None
 
 
+@dataclass
+class ExperimentRun:
+    res: Any  # sandbox.RunResult
+    report: dict | None  # the nonce-tagged observation line, parsed
+    env_desc: str
+    tampered: bool  # non-Python only: the experiment changed the target's source file
+
+
+def run_experiment(spec, unit: CodeUnit, repo_root: Path, project, install_deps: bool, evidence_dir: Path, *,
+                   suffix: str = "", round_no: int = 1, finding: Finding | None = None) -> ExperimentRun:
+    """Build (or reuse) the sandbox environment and run ONE already-accepted experiment against `repo_root`.
+
+    No model calls and no verdict: shared by verification and by `replay` (running a saved experiment
+    against another version of the code). Raises environments.EnvironmentError_ / sandbox.SandboxUnavailable.
+    """
+    from . import environments
+
+    is_py = unit.language == "python" and unit.kind != "chunk"
+    extra: dict[str, list[str]] = {}
+    if not is_py:
+        from .verify_generic import extra_by_manager
+
+        extra = extra_by_manager(spec)
+    image, env_desc = environments.ensure_environment(project, install_deps, extra)
+
+    nonce = "RMRESULT-" + secrets.token_hex(8)
+    ws = environments.make_workspace(repo_root)
+    target_before = target_after = None
+    try:
+        project_dir_in_ws = f"/repo/{project.rel_dir}" if project.rel_dir else "/repo"
+        base_env = {**dict(project.toolchain.run_env), "REPOMEDIC_NONCE": nonce, "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"}
+        if is_py:
+            modules, sys_path = module_candidates(unit, project.rel_dir)
+            runner_spec = {
+                "nonce": nonce, "module": modules[0], "modules": modules, "sys_path": sys_path,
+                "probes": [
+                    {"name": "control", "setup": spec.setup, "call": spec.control.call, "observe": spec.control.observe},
+                    {"name": "bug", "setup": spec.setup, "call": spec.bug.call, "observe": spec.bug.observe},
+                ],
+            }
+            if finding is not None:
+                atomic_write_text(evidence_dir / "test_repro.py", _render_pytest(spec, modules[0], finding))
+            with tempfile.TemporaryDirectory(prefix="repomedic-verify-") as tmp:
+                tmpd = Path(tmp)
+                shutil.copy(RUNNER_PATH, tmpd / "sandbox_runner.py")
+                (tmpd / "spec.json").write_text(json.dumps(runner_spec), encoding="utf-8")
+                res = sandbox.run_restricted(
+                    {tmpd: "/rm"}, ["python", "-I", "/rm/sandbox_runner.py", "/rm/spec.json"],
+                    timeout_s=SANDBOX_TIMEOUT_S, workdir=project_dir_in_ws, image=image, writable={ws: "/repo"},
+                    env=base_env, tmpfs_mb=256, memory="1g",
+                )
+        else:
+            target_before = environments.file_hashes(ws, [unit.source_path])
+            for f in spec.files:
+                dest = (ws / project.rel_dir / f.path) if project.rel_dir else (ws / f.path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(f.content, encoding="utf-8", newline="\n")
+            atomic_write_text(evidence_dir / f"experiment_files{suffix}.json",
+                              json.dumps([f.model_dump() for f in spec.files], indent=2))
+            prelude = ("[ -d /deps/proj/node_modules ] && [ ! -e node_modules ] && ln -s /deps/proj/node_modules node_modules; "
+                       "[ -d /deps/cargo ] && cp -r /deps/cargo /tmp/cargo 2>/dev/null; "
+                       "[ -d /deps/m2 ] && cp -r /deps/m2 /tmp/m2 2>/dev/null && export MAVEN_OPTS=-Dmaven.repo.local=/tmp/m2; "
+                       "true; ")
+            res = sandbox.run_restricted(
+                {}, ["sh", "-c", prelude + spec.run_command], timeout_s=GENERIC_TIMEOUT_S, workdir=project_dir_in_ws,
+                image=image, writable={ws: "/repo"}, env=base_env, tmpfs_mb=1024, memory="2g", cpus="2", pids=512,
+            )
+            target_after = environments.file_hashes(ws, [unit.source_path])
+    finally:
+        environments.remove_workspace(ws)
+
+    execution = {
+        "round": round_no, "environment": env_desc, "command": res.command, "returncode": res.returncode,
+        "timed_out": res.timed_out, "limits": res.limits, "stdout_tail": res.stdout[-4000:], "stderr_tail": res.stderr[-4000:],
+    }
+    atomic_write_text(evidence_dir / f"execution{suffix}.json", json.dumps(execution, indent=2))
+    if suffix:
+        atomic_write_text(evidence_dir / "execution.json", json.dumps(execution, indent=2))
+    line = next((ln for ln in reversed(res.stdout.splitlines()) if ln.startswith(nonce + " ")), None)
+    report = None
+    if line is not None:
+        try:
+            report = json.loads(line[len(nonce) + 1 :])
+        except json.JSONDecodeError:
+            report = None
+    return ExperimentRun(res, report, env_desc, (not is_py) and target_before != target_after)
+
+
 def verify_finding(
     finding: Finding,
     unit: CodeUnit,
@@ -805,86 +893,21 @@ def verify_finding(
             return finish("error", "experiment rejected before running (after repair): " + "; ".join(problems),
                           blocker="rejected_before_run", lint=problems, attempts=total_attempts)
 
-        extra: dict[str, list[str]] = {}
-        if not is_py:
-            from .verify_generic import extra_by_manager
-
-            extra = extra_by_manager(spec)
         try:
-            image, env_desc = environments.ensure_environment(project, install_deps, extra)
+            ran = run_experiment(spec, unit, repo_root, project, install_deps, evidence_dir, suffix=suffix,
+                                 round_no=round_no + 1, finding=finding)
         except environments.EnvironmentError_ as e:
             atomic_write_text(evidence_dir / "environment_build.log", e.log or str(e))
             return finish("inconclusive", f"{e} (see environment_build.log)", blocker="environment_failed", attempts=total_attempts)
         except sandbox.SandboxUnavailable as e:
             return finish("inconclusive", f"sandbox unavailable: {e}", blocker="sandbox_unavailable")
-
-        nonce = "RMRESULT-" + secrets.token_hex(8)
-        ws = environments.make_workspace(repo_root)
-        target_before = target_after = None
-        try:
-            project_dir_in_ws = f"/repo/{project.rel_dir}" if project.rel_dir else "/repo"
-            base_env = {**dict(project.toolchain.run_env), "REPOMEDIC_NONCE": nonce, "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"}
-            if is_py:
-                modules, sys_path = module_candidates(unit, project.rel_dir)
-                runner_spec = {
-                    "nonce": nonce, "module": modules[0], "modules": modules, "sys_path": sys_path,
-                    "probes": [
-                        {"name": "control", "setup": spec.setup, "call": spec.control.call, "observe": spec.control.observe},
-                        {"name": "bug", "setup": spec.setup, "call": spec.bug.call, "observe": spec.bug.observe},
-                    ],
-                }
-                atomic_write_text(evidence_dir / "test_repro.py", _render_pytest(spec, modules[0], finding))
-                with tempfile.TemporaryDirectory(prefix="repomedic-verify-") as tmp:
-                    tmpd = Path(tmp)
-                    shutil.copy(RUNNER_PATH, tmpd / "sandbox_runner.py")
-                    (tmpd / "spec.json").write_text(json.dumps(runner_spec), encoding="utf-8")
-                    res = sandbox.run_restricted(
-                        {tmpd: "/rm"}, ["python", "-I", "/rm/sandbox_runner.py", "/rm/spec.json"],
-                        timeout_s=SANDBOX_TIMEOUT_S, workdir=project_dir_in_ws, image=image, writable={ws: "/repo"},
-                        env=base_env, tmpfs_mb=256, memory="1g",
-                    )
-            else:
-                target_before = environments.file_hashes(ws, [unit.source_path])
-                for f in spec.files:
-                    dest = (ws / project.rel_dir / f.path) if project.rel_dir else (ws / f.path)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(f.content, encoding="utf-8", newline="\n")
-                atomic_write_text(evidence_dir / f"experiment_files{suffix}.json",
-                                  json.dumps([f.model_dump() for f in spec.files], indent=2))
-                prelude = ("[ -d /deps/proj/node_modules ] && [ ! -e node_modules ] && ln -s /deps/proj/node_modules node_modules; "
-                           "[ -d /deps/cargo ] && cp -r /deps/cargo /tmp/cargo 2>/dev/null; "
-                           "[ -d /deps/m2 ] && cp -r /deps/m2 /tmp/m2 2>/dev/null && export MAVEN_OPTS=-Dmaven.repo.local=/tmp/m2; "
-                           "true; ")
-                res = sandbox.run_restricted(
-                    {}, ["sh", "-c", prelude + spec.run_command], timeout_s=GENERIC_TIMEOUT_S, workdir=project_dir_in_ws,
-                    image=image, writable={ws: "/repo"}, env=base_env, tmpfs_mb=1024, memory="2g", cpus="2", pids=512,
-                )
-                target_after = environments.file_hashes(ws, [unit.source_path])
-        except sandbox.SandboxUnavailable as e:
-            environments.remove_workspace(ws)
-            return finish("inconclusive", f"sandbox unavailable: {e}", blocker="sandbox_unavailable")
-        environments.remove_workspace(ws)
-
-        execution = {
-            "round": round_no + 1, "environment": env_desc, "command": res.command, "returncode": res.returncode,
-            "timed_out": res.timed_out, "limits": res.limits, "stdout_tail": res.stdout[-4000:], "stderr_tail": res.stderr[-4000:],
-        }
-        atomic_write_text(evidence_dir / f"execution{suffix}.json", json.dumps(execution, indent=2))
-        if suffix:
-            atomic_write_text(evidence_dir / "execution.json", json.dumps(execution, indent=2))
+        res, report, env_desc = ran.res, ran.report, ran.env_desc
         if res.timed_out:
             return finish("inconclusive", f"sandbox timed out after {res.limits.get('timeout_s')}s", executed=True,
                           blocker="timeout", attempts=total_attempts)
-        if not is_py and target_before != target_after:
+        if ran.tampered:
             return finish("error", "the experiment modified the target's source file; rejected as tampering",
                           executed=True, blocker="tampering", attempts=total_attempts)
-        line = next((ln for ln in reversed(res.stdout.splitlines()) if ln.startswith(nonce + " ")), None)
-        report = None
-        if line is not None:
-            try:
-                report = json.loads(line[len(nonce) + 1 :])
-            except json.JSONDecodeError:
-                report = None
         failure = _setup_failure(is_py, report, res)
         if failure and round_no < SETUP_RETRIES:
             note = ("\n\nYOUR PREVIOUS EXPERIMENT FAILED DURING SETUP, before the bug input was exercised, so nothing was "

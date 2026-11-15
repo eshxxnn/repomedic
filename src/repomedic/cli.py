@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -13,6 +14,7 @@ import typer
 from . import sandbox
 from .index import IndexError_, index_repository
 from .provider import ClaudeCodeProvider, ProviderCallError, ProviderUnavailable
+from .artifacts import RunStore
 from .remote import RemoteError
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="On-demand AI bug discovery for local Python repos.")
@@ -220,6 +222,53 @@ def fake_responder(system_prompt: str, user_prompt: str, schema: dict) -> dict:
             "oracle_basis": "none: fake provider", "oracle_source": "other", "confidence": "low",
         }],
     }
+
+
+@app.command()
+def replay(
+    run: str = typer.Argument(..., help="Run id (in --runs-dir) or path to a run folder."),
+    against: Path = typer.Option(..., "--against", help="Another version of the repository, e.g. the commit with the fix."),
+    finding: str | None = typer.Option(None, "--finding", help="One finding id (default: every finding that was executed)."),
+    label: str = typer.Option("", help="Name for this version in the records, e.g. 'fix commit abc123'."),
+    runs_dir: Path = typer.Option(Path("runs"), help="Where run artifacts are."),
+    out: Path | None = typer.Option(None, help="Where to write replay records (default: <run>/replays/<label or folder name>/)."),
+    install_deps: bool = typer.Option(True, help="Install that version's dependencies into a cached sandbox image."),
+    as_json: bool = typer.Option(False, "--json", help="Print the records as JSON."),
+) -> None:
+    """Re-run findings' SAVED experiments, unchanged, against another version of the code (no AI calls).
+    Shows whether each bug is fixed, still there, or changed in that version."""
+    from .replay import ReplayError, replay_finding
+
+    run_dir = Path(run) if Path(run).is_dir() else runs_dir / run
+    if not (run_dir / "run.json").is_file():
+        typer.echo(f"error: no run at {run_dir}", err=True)
+        raise typer.Exit(2)
+    if not against.is_dir():
+        typer.echo(f"error: --against {against} is not a folder", err=True)
+        raise typer.Exit(2)
+    store = RunStore(run_dir)
+    if finding:
+        ids = [finding]
+    else:
+        ids = []
+        for f in store.read_findings():
+            v = store.verification_dir(f.finding_id) / "verdict.json"
+            if v.is_file() and json.loads(v.read_text(encoding="utf-8")).get("executed"):
+                ids.append(f.finding_id)
+    base = out or (run_dir / "replays" / re.sub(r"[^A-Za-z0-9._-]+", "_", label or against.resolve().name))
+    records = []
+    for fid in ids:
+        try:
+            rec = replay_finding(run_dir, fid, against, base / fid, install_deps=install_deps, label=label)
+        except ReplayError as e:
+            rec = {"finding_id": fid, "outcome": "not_replayable", "detail": str(e)}
+        records.append(rec)
+        if not as_json:
+            typer.echo(f"  {fid}: {rec['outcome']:<20} {rec.get('detail', '')}")
+    if as_json:
+        typer.echo(json.dumps(records, indent=2, default=str))
+    elif not ids:
+        typer.echo("No executed findings to replay.")
 
 
 @app.command()
