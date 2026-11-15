@@ -797,3 +797,17 @@ held-back repo is needed for an honest score.
 
 Interview angle: *an evaluation that reports 100% precision is a broken evaluation. Calibrate the
 judge with planted errors before trusting its numbers.*
+
+## 2026-11-15 — signalrcore re-judged with the strict judge, decoys and baseline
+
+**What:** re-ran triage on the signalrcore 1.0.2 case with two-vote (Sonnet + Opus) strict triage, 8 decoys,
+and a plain "find the bugs" baseline (same model). The v1 triage is archived in the case workspace.
+
+**Result:** RepoMedic 8/10 known bugs (5 Proven, 8 replay-confirmed), 60 findings, 0 judged false alarms,
+"worth fixing" precision 39%. Plain prompt: 7/10 known bugs, 83 findings, 6 false alarms, worth fixing 27%,
+nothing proven by running code (RepoMedic: 34).
+
+**Why it matters:** the judges accepted 4 of 8 decoys (planted false claims), so the "any defect" precision
+(100%) is not trustworthy on its own. The decoys show the judge grades the *code* (it sees a real problem
+nearby) rather than whether the *claim's stated behavior* is true. The comparison with the baseline is still
+fair because both were judged the same way; absolute precision needs the human spot-check or a claim-focused judge.
