@@ -21,7 +21,7 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # for heatmap.py
 
-from heatmap import build_figure, legend_items  # noqa: E402
+from heatmap import build_figure, build_treemap, legend_items, section_table  # noqa: E402
 
 from repomedic.artifacts import RunStore, list_runs  # noqa: E402
 from repomedic.launch import launch_scan  # noqa: E402
@@ -261,25 +261,36 @@ def show_run() -> None:
 
     left, right = st.columns([3, 2], gap="large")
     with left:
-        st.markdown("#### Function coverage map")
+        st.markdown("#### Coverage map")
         st.markdown(" ".join(
             f"<span style='display:inline-block;padding:1px 7px;margin:2px;border-radius:4px;background:{color};"
             f"color:{'#0b0b0b' if s in ('S',) or (MODE == 'dark' and s in ('R', 'X')) else ('#52514e' if s == 'U' and MODE == 'light' else '#ffffff')};"
             f"font-size:12px'><b>{s}</b> {label}</span>"
             for s, color, label in legend_items(MODE)
         ), unsafe_allow_html=True)
-        st.caption(" · ".join(f"{s}: {n}" for s, n in view.status_counts.items()) + f"  (one cell per selected function, {len(view.units)} total)")
-        event = st.plotly_chart(
-            build_figure(view, MODE, ss.selected_unit), key=f"map-{m.run_id}", on_select="rerun",
-            selection_mode="points", width="stretch", config={"displayModeBar": False},
-        )
-        points = (event or {}).get("selection", {}).get("points", []) if isinstance(event, dict) else getattr(getattr(event, "selection", None), "points", [])
-        if points:
-            pick = points[0].get("customdata")
-            pick = pick[0] if isinstance(pick, list) else pick
-            if pick and pick != ss.last_chart_pick:
-                ss.last_chart_pick = pick
-                ss.selected_unit = pick
+        st.caption(" · ".join(f"{s}: {n}" for s, n in view.status_counts.items()) + f"  (one block per selected function/chunk, {len(view.units)} total)")
+        layout = st.radio("Map layout", ["Treemap (sized by lines of code)", "Grid (one row per file)"], horizontal=True,
+                          label_visibility="collapsed", key="map_layout")
+        if layout.startswith("Treemap"):
+            st.caption("Click a section/folder/file to zoom in; use the path bar to zoom out. Pick a function on the right for details.")
+            st.plotly_chart(build_treemap(view, MODE, ss.selected_unit), key=f"tree-{m.run_id}", width="stretch",
+                            config={"displayModeBar": False})
+        else:
+            event = st.plotly_chart(
+                build_figure(view, MODE, ss.selected_unit), key=f"map-{m.run_id}", on_select="rerun",
+                selection_mode="points", width="stretch", config={"displayModeBar": False},
+            )
+            points = (event or {}).get("selection", {}).get("points", []) if isinstance(event, dict) else getattr(getattr(event, "selection", None), "points", [])
+            if points:
+                pick = points[0].get("customdata")
+                pick = pick[0] if isinstance(pick, list) else pick
+                if pick and pick != ss.last_chart_pick:
+                    ss.last_chart_pick = pick
+                    ss.selected_unit = pick
+        if len({uv.unit.section for uv in view.units}) > 1:
+            st.markdown("##### Coverage by section")
+            st.dataframe(section_table(view), width="stretch", hide_index=True,
+                         column_order=["section", "units", "inspected", "coverage", "S", "R", "X", "languages"])
         excl = view.snapshot.exclusions
         with st.expander(f"Not in the map: {len(excl)} exclusion(s), {m.eligible_units - m.selected_units} eligible but outside scope cap"):
             if excl:

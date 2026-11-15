@@ -527,3 +527,42 @@ is worse than missing context.
 - Top-level statements in files that also have functions aren't inspected yet.
 - No type inference anywhere, so `obj.method()` usually stays unresolved.
 
+---
+
+## Repository URLs, treemap, and the first real-repo scan (2026-11-14)
+
+### Scan by URL
+Paste `https://github.com/owner/repo` (or `owner/repo`) anywhere a path is accepted. The scan
+process shallow-clones the latest commit into `runs/_repos/owner__repo@<sha>` and scans it like a
+local folder. Safety choices worth explaining:
+- **Strict URL regex**: only https, GitHub SSH, or `owner/repo`. Git URLs can carry dangerous
+  options (`--upload-pack=...`) or transports (`ext::`, `file://`); the tests try those and they're
+  rejected.
+- **Clone = download only**: git never clones hooks, we skip submodules and LFS blobs, and
+  `GIT_TERMINAL_PROMPT=0` means it can't hang waiting for a password.
+- **Provenance**: the run records the URL and exact commit, so a finding always points at a fixed
+  version of the code. Re-scanning the same commit reuses the cache.
+Live check: `repomedic index https://github.com/pallets/itsdangerous` cloned and inventoried 55 units.
+
+### Treemap
+The coverage map is now a **treemap**: nested blocks for section → folder → file → function, each
+function's block **sized by its number of lines** and colored by status (letter included). Why:
+- A grid of equal squares hid the shape of the repo and looked empty on small projects.
+- Size by lines of code shows where the code mass is: a 200-line function is visibly bigger than
+  a 3-line helper, which is also roughly where bugs are likelier to live.
+- Folders and files stay neutral grey and show `inspected/total`. If a folder turned red whenever a
+  child was red, the map would exaggerate problems; red means *this* function.
+
+### First real-repo scan: `onepiece-pregrade` (owner-approved)
+42/42 units inspected across Python, JavaScript, PowerShell and a Dockerfile in 3 sections, 0 errors,
+9 findings (notional ≈ $0.68). The run exposed two real weaknesses in *our* verification:
+1. **Over-strict lint (fixed, D48):** 4 experiments were rejected because they re-imported
+   `uuid4`/`UUID`, the same objects the module itself imports. Harmless, now allowed; rebinding to
+   anything else is still blocked.
+2. **Missing dependencies:** the API module imports `pydantic`, which the bare sandbox doesn't have,
+   so verification was correctly `inconclusive` ("environment problem, not evidence"). This is what
+   opt-in dependency installation (D41) is for. It's next.
+
+Lesson: test fixtures written by the same person who wrote the guards pass easily. Real code is
+where the false rejections show up. That's why QA on unfamiliar repos matters.
+

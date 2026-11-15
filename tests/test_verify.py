@@ -390,3 +390,27 @@ def test_engine_verify_with_docker_down_marks_inconclusive(tmp_path, monkeypatch
     store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs", verify=True), provider=FakeProvider(responder))
     f = store.read_findings()[0]
     assert f.status == "inconclusive" and any("sandbox unavailable" in n for n in f.validation_notes)
+
+
+def test_reimporting_same_object_as_target_module_is_allowed(tmp_path):
+    from repomedic.verify import module_import_bindings
+
+    repo = tmp_path / "r"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "__init__.py").write_text("")
+    (repo / "pkg" / "ids.py").write_text(
+        "from uuid import uuid4, UUID\nimport json\n\ndef new_id():\n    \"\"\"Return a new id string.\"\"\"\n    return str(uuid4())\n")
+    unit = index_repository(repo).unit("pkg/ids.py::new_id")
+    protected = module_top_level_names(repo, unit)
+    same = module_import_bindings(repo, unit)
+
+    def run(setup):
+        s = ProbeSpec.model_validate(spec(setup=setup, oracle_quote="Return a new id string.",
+                                          control={"call": "new_id()", "observe": "len(result)", "expected": V("36")},
+                                          bug={"call": "new_id()", "observe": "type(result).__name__", "expected": V("'str'"),
+                                               "predicted_actual": V("'UUID'")}))
+        return lint_spec(s, "new_id", protected, same)
+
+    assert run("from uuid import uuid4\nimport json") == []  # same objects the module imports
+    assert any("rebinds" in p for p in run("from json import dumps as uuid4"))  # different object -> tampering
+    assert any("rebinds" in p for p in run("import os.path as json")) or any("forbidden" in p for p in run("import os.path as json"))

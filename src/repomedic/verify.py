@@ -104,7 +104,8 @@ Your job is to design a fair EXPERIMENT that TESTS the claim. Your job is not to
 
 You do not write assertions. You provide:
   - setup: Python statements (may be empty) run in a namespace where every name defined in the target
-    module is already available (e.g. call `is_passing(50)` directly). You may import standard-library
+    module, including names it imports, is already available (e.g. call `is_passing(50)` directly; do not
+    re-import what the module already imports). You may import standard-library
     helpers (decimal, datetime, collections, ...) or other modules of the same repository.
   - control: a call where the ORACLE and the CURRENT CODE should AGREE (a non-buggy input),
     with its expected outcome. This proves the experiment itself is sound.
@@ -208,6 +209,20 @@ def module_top_level_names(repo_root: Path, unit: CodeUnit) -> set[str]:
     return names
 
 
+def module_import_bindings(repo_root: Path, unit: CodeUnit) -> dict[str, str]:
+    """Names the target module binds via absolute imports: alias -> 'module.name' (or 'module')."""
+    tree = ast.parse((repo_root / unit.source_path).read_bytes().decode("utf-8-sig"))
+    out: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for a in node.names:
+                out[a.asname or a.name] = f"{node.module}.{a.name}"
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+    return out
+
+
 # --------------------------------------------------------------------------- lint (anti-tamper)
 
 
@@ -217,7 +232,8 @@ def _root_name(node: ast.AST) -> str | None:
     return node.id if isinstance(node, ast.Name) else None
 
 
-def lint_spec(spec: ProbeSpec, symbol: str, protected: set[str]) -> list[str]:
+def lint_spec(spec: ProbeSpec, symbol: str, protected: set[str], same_imports: dict[str, str] | None = None) -> list[str]:
+    same_imports = same_imports or {}
     problems: list[str] = []
     pieces = {"setup": (spec.setup, "exec")}
     for pname, probe in (("control", spec.control), ("bug", spec.bug)):
@@ -246,14 +262,20 @@ def lint_spec(spec: ProbeSpec, symbol: str, protected: set[str]) -> list[str]:
                 for a in n.names:
                     if a.name.split(".")[0] in FORBIDDEN_MODULES:
                         problems.append(f"{label}: forbidden import '{a.name}'")
-                    if (a.asname or a.name.split(".")[0]) in protected:
-                        problems.append(f"{label}: import rebinds target-module name '{a.asname or a.name}'")
+                    bound = a.asname or a.name.split(".")[0]
+                    same = same_imports.get(bound) == (a.name if a.asname else a.name.split(".")[0])
+                    if bound in protected and not same:
+                        problems.append(f"{label}: import rebinds target-module name '{bound}'")
             elif isinstance(n, ast.ImportFrom):
                 if (n.module or "").split(".")[0] in FORBIDDEN_MODULES:
                     problems.append(f"{label}: forbidden import from '{n.module}'")
                 for a in n.names:
-                    if (a.asname or a.name) in protected:
-                        problems.append(f"{label}: import rebinds target-module name '{a.asname or a.name}'")
+                    bound = a.asname or a.name
+                    # Re-importing the exact same object the target module imports (e.g. `from uuid import uuid4`)
+                    # is harmless; rebinding the name to anything else is tampering.
+                    same = not n.level and same_imports.get(bound) == f"{n.module}.{a.name}"
+                    if bound in protected and not same:
+                        problems.append(f"{label}: import rebinds target-module name '{bound}'")
             elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name in protected:
                 problems.append(f"{label}: redefines target-module name '{n.name}'")
             elif isinstance(n, ast.ClassDef):
@@ -586,7 +608,7 @@ def verify_finding(
 
     symbol = target_symbol(unit)
     protected = module_top_level_names(repo_root, unit)
-    problems = lint_spec(spec, symbol, protected)
+    problems = lint_spec(spec, symbol, protected, module_import_bindings(repo_root, unit))
     if problems:
         return finish("error", "generated experiment rejected by anti-tamper lint: " + "; ".join(problems), result.model_info, lint=problems)
     grounded = oracle_grounded(spec, finding, unit_source)
