@@ -197,28 +197,42 @@ def test_start_scan_rejects_missing_path(app_env):
     assert at.session_state["launch"] is None
 
 
-def test_treemap_hierarchy_sizes_and_neutral_containers(tmp_path):
-    from heatmap import CONTAINER_FILL, PALETTE, build_treemap
+def test_treemap_layout_clickable_blocks_sized_and_zoomable(tmp_path):
+    import treemap
+    from heatmap import CONTAINER_FILL, PALETTE
     from polyglot_fixture import build as build_poly
 
     repo = build_poly(tmp_path / "poly")
     store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs"), provider=FakeProvider(lambda *a: {"summary": "ok", "hypotheses": []}))
     v = build_run_view(store)
-    t = build_treemap(v, "light").data[0]
-    ids, parents, values = list(t.ids), list(t.parents), list(t.values)
-    leaves = [i for i in ids if i.startswith("unit:")]
-    assert len(leaves) == len(v.units)  # one block per unit
-    idx = {n: k for k, n in enumerate(ids)}
-    for n in ids:  # branchvalues="total": every parent equals the sum of its children
-        kids = [values[k] for k, p in enumerate(parents) if p == n]
-        if kids:
-            assert abs(values[idx[n]] - sum(kids)) < 1e-6, n
-    u = v.units[0].unit
-    assert values[idx[f"unit:{u.unit_id}"]] == u.end_line - u.start_line + 1  # sized by lines
-    assert parents[idx["file:frontend/src/cart.ts"]] == "dir:frontend/src"
-    assert parents[idx["dir:frontend/src"]] == "dir:frontend" and parents[idx["dir:frontend"]] == "root"
-    assert parents[idx["file:setup.sh"]] == "root" and parents[idx["root"]] == ""
-    colors = list(t.marker.colors)
-    assert colors[idx["dir:frontend"]] == CONTAINER_FILL["light"]["dir"]  # containers never carry status color
-    assert colors[idx[f"unit:{u.unit_id}"]] == PALETTE["light"]["I"]
-    assert all(lbl.split(" ", 1)[0] in "UPISRX" for lbl, i in zip(t.labels, ids) if i.startswith("unit:"))
+
+    data = treemap.layout(v, "light", treemap.ROOT, selected=v.units[0].unit.unit_id)
+    rects = {r["id"]: r for r in data["rects"]}
+    units = [r for r in data["rects"] if r["kind"] == "unit"]
+    assert {r["id"] for r in units} == {uv.unit.unit_id for uv in v.units}  # every function is a clickable block
+    for r in data["rects"]:  # inside the canvas
+        assert -0.01 <= r["left"] and r["left"] + r["width"] <= 100.01 and r["top"] >= 0 and r["top"] + r["height"] <= treemap.HEIGHT + 0.01
+    assert rects["frontend"]["kind"] == "dir" and rects["frontend"]["color"] == CONTAINER_FILL["light"]["dir"]  # neutral containers
+    assert rects[v.units[0].unit.unit_id]["selected"] is True
+    assert all(r["label"].split(" ", 1)[0] in "UPISRX" and r["color"] == PALETTE["light"][r["label"][0]] for r in units)
+
+    # area is proportional to lines of code (within one parent the squarify layout preserves ratios)
+    cart = {r["id"]: r["width"] * r["height"] for r in units if r["id"].startswith("frontend/src/cart.ts::")}
+    loc = {uv.unit.unit_id: uv.unit.end_line - uv.unit.start_line + 1 for uv in v.units if uv.unit.unit_id in cart}
+    a, b = sorted(cart)[:2]
+    assert abs(cart[a] / cart[b] - loc[a] / loc[b]) < 0.35 * (loc[a] / loc[b])
+
+    zoomed = treemap.layout(v, "light", "frontend/src")
+    assert [c["path"] for c in zoomed["crumbs"]] == [treemap.ROOT, "frontend", "frontend/src"]
+    assert {r["id"].split("::")[0] for r in zoomed["rects"] if r["kind"] == "unit"} == {"frontend/src/cart.ts", "frontend/src/fmt.ts", "frontend/src/routes.js"}
+    assert treemap.layout(v, "light", "no/such/folder")["crumbs"] == [{"label": "poly", "path": treemap.ROOT}]
+
+
+def test_squarify_fills_rectangle_exactly():
+    import treemap
+
+    rects = treemap.squarify([("a", 6), ("b", 6), ("c", 4), ("d", 3), ("e", 2), ("f", 2), ("g", 1)], 0, 0, 600, 400)
+    assert len(rects) == 7
+    assert abs(sum(w * h for _, _, _, w, h in rects) - 600 * 400) < 1e-6
+    areas = {k: w * h for k, _, _, w, h in rects}
+    assert abs(areas["a"] / areas["g"] - 6) < 1e-6

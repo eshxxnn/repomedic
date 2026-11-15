@@ -21,7 +21,8 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # for heatmap.py
 
-from heatmap import build_figure, build_treemap, legend_items  # noqa: E402
+import treemap  # noqa: E402
+from heatmap import build_figure, legend_items  # noqa: E402
 
 from repomedic.artifacts import RunStore, list_runs  # noqa: E402
 from repomedic.launch import launch_scan  # noqa: E402
@@ -95,7 +96,16 @@ launch = ss.launch
 if launch is not None:
     run_dir_exists = (RUNS_DIR / launch.run_id / "run.json").exists()
     if launch.running() and not run_dir_exists:
-        st.info(f"Starting scan {launch.run_id}: checking Claude subscription auth and indexing…")
+        # The scan process is still authenticating / cloning / indexing. Wait for its run folder,
+        # then switch to it automatically (reading files only; nothing is started here).
+        st.info(f"Starting scan {launch.run_id}: checking Claude subscription auth, fetching and indexing…")
+
+        def _wait_for_run() -> None:
+            if (RUNS_DIR / launch.run_id / "run.json").exists() or not launch.running():
+                st.rerun()
+
+        st.fragment(_wait_for_run, run_every=1.0)()
+        st.stop()
     elif not launch.running() and not run_dir_exists:
         st.error("The scan process exited before creating a run (nothing was scanned):")
         st.code(launch.log_tail() or "(no output)")
@@ -104,9 +114,7 @@ if launch is not None:
 
 runs = list_runs(RUNS_DIR)
 if not runs:
-    st.info("No runs yet. Enter a repository path and press **Start Scan**, or run `repomedic scan <path>`.")
-    if launch is not None and launch.running():
-        st.fragment(lambda: st.rerun() if (RUNS_DIR / launch.run_id / "run.json").exists() else None, run_every=POLL_SECONDS)()
+    st.info("No runs yet. Enter a repository path or URL and press **Start Scan**, or run `repomedic scan <path>`.")
     st.stop()
 
 run_ids = [r.run_id for r in runs]
@@ -318,9 +326,16 @@ def show_run() -> None:
         layout = st.radio("Map layout", ["Treemap (sized by lines of code)", "Grid (one row per file)"], horizontal=True,
                           label_visibility="collapsed", key="map_layout")
         if layout.startswith("Treemap"):
-            st.caption("Click a folder or file to zoom in; use the path bar on top to zoom out. Pick a function on the right for details.")
-            st.plotly_chart(build_treemap(view, MODE, ss.selected_unit), key=f"tree-{m.run_id}", width="stretch",
-                            config={"displayModeBar": False})
+            st.caption("Click a function to see its details →  ·  click a folder/file name to zoom in  ·  use the path above the map to zoom out.")
+            if ss.get("tm_run") != m.run_id:
+                ss.tm_run, ss.tm_focus = m.run_id, treemap.ROOT
+            picked_unit, zoom_to = treemap.render(view, MODE, ss.tm_focus, ss.selected_unit, key=f"tm-{m.run_id}")
+            if picked_unit and picked_unit != ss.selected_unit:
+                ss.selected_unit = picked_unit
+                st.rerun()
+            if zoom_to and zoom_to != ss.tm_focus:
+                ss.tm_focus = zoom_to
+                st.rerun()
         else:
             event = st.plotly_chart(
                 build_figure(view, MODE, ss.selected_unit), key=f"map-{m.run_id}", on_select="rerun",
