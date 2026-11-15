@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .artifacts import RunStore, derive_counts
+from .artifacts import RunStore, derive_counts, is_paused
 from .models import CodeUnit, Finding, InspectionRecord, RunManifest, Snapshot
 
 STATUS_ORDER = ["R", "S", "X", "I", "P", "U"]
@@ -63,7 +63,7 @@ def derive_status(unit: CodeUnit, rec: InspectionRecord | None, findings: list[F
         return "R"
     if statuses & OPEN_STATUSES:
         return "S"
-    if rec is None:
+    if rec is None or is_paused(rec):
         return "U"
     return {"error": "X", "completed": "I", "in_progress": "P"}.get(rec.inspection_status, "U")
 

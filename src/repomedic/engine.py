@@ -32,7 +32,12 @@ from .remote import fetch_repo, looks_remote
 from .provider import ClaudeCodeProvider, Provider, ProviderCallError, ProviderLimitReached, ProviderUnavailable
 from .scanner import PROMPT_VERSION, SYSTEM_PROMPT, build_user_prompt, output_schema, parse_model_output, validate_hypotheses
 
-MAX_CONSECUTIVE_ERRORS = 3  # e.g. usage limit reached / auth expired: stop instead of burning through units
+# A unit that can't be inspected never ends a run: it is retried once, then marked X and the scan moves
+# on (D59). Only SYSTEM-wide failures stop a run: a failed health check (auth/CLI), or the same provider
+# error repeating across this many DIFFERENT units in a row. Usage limits stop at once (resumable).
+UNIT_RETRIES = 1
+MAX_CONSECUTIVE_ERRORS = 5
+HEALTH_CHECK_AFTER = 2
 
 
 @dataclass
@@ -130,6 +135,7 @@ def scan_repository(
 
     schema = output_schema()
     consecutive_errors = 0
+    error_signatures: list[str] = []
     total = snapshot.selected_count
 
     def counts() -> dict:
@@ -154,6 +160,7 @@ def scan_repository(
         except Exception as e:  # a verifier bug must not erase a completed inspection
             outcome = VerificationOutcome("error", f"internal verifier error: {type(e).__name__}: {e}", vdir)
         f.status = outcome.verdict
+        f.proof_qualifier = outcome.qualifier
         f.verification_dir = vdir.relative_to(store.dir).as_posix()
         f.validation_notes = [n for n in f.validation_notes if not n.startswith("verification:")]
         f.validation_notes.append(f"verification: {outcome.verdict}: {outcome.reason}")
@@ -198,10 +205,21 @@ def scan_repository(
                 ctx_text = ctx.text
                 store.write_context(ctx.context_id, ctx.text)
                 rec.context_ids = [ctx.context_id]
-                result = provider.call_structured(SYSTEM_PROMPT, build_user_prompt(ctx.text), schema)
+                last_exc: Exception | None = None
+                for _try in range(UNIT_RETRIES + 1):  # transient/unit-specific problems get one more try
+                    try:
+                        result = provider.call_structured(SYSTEM_PROMPT, build_user_prompt(ctx.text), schema)
+                        parsed = parse_model_output(result.output)
+                        last_exc = None
+                        break
+                    except (ProviderUnavailable, ProviderLimitReached):
+                        raise
+                    except (ProviderCallError, ValidationError) as e:
+                        last_exc = e
+                if last_exc is not None:
+                    raise last_exc
                 rec.model_info = {**result.model_info, "prompt_version": PROMPT_VERSION,
                                   "context_included": ctx.included, "context_omitted": ctx.omitted}
-                parsed = parse_model_output(result.output)
                 new_findings, rejected = validate_hypotheses(parsed, unit, source, snapshot.snapshot_hash)
                 findings.extend(new_findings)
                 store.write_findings(findings)
@@ -216,9 +234,9 @@ def scan_repository(
             except ProviderCallError as e:
                 rec.error_reason = f"provider: {e}"
                 consecutive_errors += 1
-            except ValidationError as e:
-                rec.error_reason = f"malformed model output: {e.error_count()} schema errors"
-                consecutive_errors += 1
+                error_signatures.append(_signature(str(e)))
+            except ValidationError as e:  # this unit's output was malformed twice: unit-specific, never stops the run
+                rec.error_reason = f"malformed model output (after retry): {e.error_count()} schema errors"
             except _InspectionFailure as e:
                 rec.error_reason = str(e)
             except Exception as e:  # never let one unit kill the run silently
@@ -233,11 +251,17 @@ def scan_repository(
                     verify_one(i, f, unit, source, ctx_text)
                 refresh_manifest()
 
-            if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                manifest.status = "aborted"
-                manifest.status_detail = (f"stopped after {consecutive_errors} consecutive model errors; last: {rec.error_reason}. "
-                                          f"Resume later with: repomedic scan --resume {store.run_id}")
-                break
+            if rec.inspection_status == "completed":
+                error_signatures.clear()
+            elif consecutive_errors >= HEALTH_CHECK_AFTER and consecutive_errors == len(error_signatures):
+                provider.preflight()  # free check (no model call): raises ProviderUnavailable if auth/CLI is broken
+                recent = error_signatures[-MAX_CONSECUTIVE_ERRORS:]
+                if len(recent) >= MAX_CONSECUTIVE_ERRORS and len(set(recent)) == 1:
+                    manifest.status = "aborted"
+                    manifest.status_detail = (f"the model provider failed the same way on {len(recent)} different functions in a row "
+                                              f"({rec.error_reason}); this looks system-wide, not specific to your code. "
+                                              f"Resume later with: repomedic scan --resume {store.run_id}")
+                    break
         else:
             manifest.status = "completed"
     except ProviderLimitReached as e:
@@ -263,6 +287,13 @@ def scan_repository(
 
 class ResumeError(ValueError):
     pass
+
+
+def _signature(message: str) -> str:
+    """Error 'shape' without numbers/ids, to tell one systemic error from varied unit-specific ones."""
+    import re as _re
+
+    return _re.sub(r"\d+", "#", message.lower())[:80]
 
 
 def _resume_repo_root(manifest: RunManifest, runs_dir: Path, repo_path) -> Path:

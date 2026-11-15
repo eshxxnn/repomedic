@@ -140,10 +140,22 @@ class RunStore:
         return latest
 
 
+PAUSE_MARKERS = ("usage limit", "api_error=429", "hit your", "scan interrupted", "stopped by user")
+
+
+def is_paused(rec: InspectionRecord | None) -> bool:
+    """An 'error' that only means the scan was paused (usage limit / interruption): the unit was never
+    really checked, so it counts as not-yet-attempted, not as a failed inspection (D59)."""
+    if rec is None or rec.inspection_status != "error" or not rec.error_reason:
+        return False
+    reason = rec.error_reason.lower()
+    return reason.startswith("stopped:") or any(m in reason for m in PAUSE_MARKERS)
+
+
 def derive_counts(selected_unit_ids: list[str], latest: dict[str, InspectionRecord], findings: list[Finding]) -> dict:
     """Counts shown in run.json and the UI. Derived from records, never estimated."""
     selected = set(selected_unit_ids)
-    recs = [r for uid, r in latest.items() if uid in selected]
+    recs = [r for uid, r in latest.items() if uid in selected and not is_paused(r)]
     completed = sum(1 for r in recs if r.inspection_status == "completed")
     failed = sum(1 for r in recs if r.inspection_status == "error")
     attempted = sum(1 for r in recs if r.inspection_status in ("completed", "error", "in_progress"))

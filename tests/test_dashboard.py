@@ -236,3 +236,22 @@ def test_squarify_fills_rectangle_exactly():
     assert abs(sum(w * h for _, _, _, w, h in rects) - 600 * 400) < 1e-6
     areas = {k: w * h for k, _, _, w, h in rects}
     assert abs(areas["a"] / areas["g"] - 6) < 1e-6
+
+
+
+def test_units_stopped_by_a_pause_show_as_not_checked_not_failed(tmp_path):
+    def responder(system_prompt, user_prompt, schema):
+        import re as _re
+
+        name = _re.search(r"unit: (\S+)", user_prompt).group(1)
+        if name == "report_grade":
+            from repomedic.provider import ProviderLimitReached
+
+            return ProviderLimitReached("You've hit your 5-hour limit")
+        return {"summary": "ok", "hypotheses": []}
+
+    store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs"), provider=FakeProvider(responder))
+    v = build_run_view(store)
+    status = {u.unit.qualified_name: u.status for u in v.units}
+    assert status == {"is_passing": "I", "report_grade": "U", "is_valid_score": "U"}
+    assert v.counts["failed_units"] == 0 and store.read_manifest().status == "aborted"

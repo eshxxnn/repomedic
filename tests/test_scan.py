@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -205,14 +206,71 @@ def test_provider_error_and_malformed_output_are_errors_not_inspected(tmp_path):
     assert (m.attempted_units, m.completed_units, m.failed_units, m.status) == (3, 1, 2, "completed")
 
 
-def test_consecutive_errors_abort_and_leave_rest_unseen(tmp_path, monkeypatch):
-    monkeypatch.setattr("repomedic.engine.MAX_CONSECUTIVE_ERRORS", 2)
-    store = run_scan(tmp_path, lambda *a: ProviderCallError("usage limit reached"))
-    m = store.read_manifest()
-    assert m.status == "aborted" and "usage limit" in m.status_detail
-    assert (m.attempted_units, m.failed_units, m.completed_units) == (2, 2, 0)
-    assert "demo_math/grades.py::is_valid_score" not in store.latest_inspections()  # unseen, not faked
+def _many_units_repo(tmp_path, n=8):
+    repo = tmp_path / "many"
+    repo.mkdir()
+    body = "".join("def f%d(x):\n    return x + %d\n\n" % (i, i) for i in range(n))
+    (repo / "m.py").write_text(body, encoding="utf-8")
+    return repo
 
+
+def test_unit_specific_failures_never_stop_the_run(tmp_path):
+    repo = _many_units_repo(tmp_path)
+    errors = iter(["timeout after 240s", "CLI exit 1: segfault", "model call failed: overloaded"] * 10)
+
+    def responder(system_prompt, user_prompt, schema):
+        name = re.search(r"unit: (\S+)", user_prompt).group(1)
+        if name in ("f1", "f2", "f3", "f4"):
+            return ProviderCallError(next(errors) + f" ({name})")  # varied, unit-specific problems
+        return {"summary": "fine", "hypotheses": []}
+
+    store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs"), provider=FakeProvider(responder))
+    m = store.read_manifest()
+    assert m.status == "completed"  # four failures in a row did NOT end the run
+    assert (m.completed_units, m.failed_units) == (4, 4)
+
+
+def test_malformed_output_is_retried_then_marked_not_fatal(tmp_path):
+    repo = _many_units_repo(tmp_path, n=3)
+    calls = {"f0": 0}
+
+    def responder(system_prompt, user_prompt, schema):
+        name = re.search(r"unit: (\S+)", user_prompt).group(1)
+        if name == "f0":
+            calls["f0"] += 1
+            return {"summary": "x", "hypotheses": [{"line_number": "two"}]} if calls["f0"] == 1 else {"summary": "ok", "hypotheses": []}
+        return {"summary": "ok", "hypotheses": []}
+
+    store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs"), provider=FakeProvider(responder))
+    assert calls["f0"] == 2 and store.read_manifest().completed_units == 3  # retry succeeded
+
+
+def test_same_error_on_many_units_is_systemic_and_resumable(tmp_path):
+    repo = _many_units_repo(tmp_path)
+    store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs"),
+                            provider=FakeProvider(lambda *a: ProviderCallError("connection reset by peer")))
+    m = store.read_manifest()
+    assert m.status == "aborted" and "system-wide" in m.status_detail and "--resume" in m.status_detail
+    assert m.failed_units == 5 and "m.py::f7" not in store.latest_inspections()  # rest left unseen
+
+
+def test_health_check_catches_a_broken_provider(tmp_path):
+    repo = _many_units_repo(tmp_path)
+
+    class Broken(FakeProvider):
+        def __init__(self):
+            super().__init__(lambda *a: ProviderCallError("CLI crashed"))
+            self.checks = 0
+
+        def preflight(self):
+            self.checks += 1
+            if self.checks > 1:  # first call is the scan's own preflight
+                raise ProviderUnavailable("Claude Code is not logged in")
+            return super().preflight()
+
+    store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs"), provider=Broken())
+    m = store.read_manifest()
+    assert m.status == "failed" and "not logged in" in m.status_detail and m.failed_units == 2
 
 def test_preflight_failure_creates_no_run(tmp_path):
     class Down(FakeProvider):

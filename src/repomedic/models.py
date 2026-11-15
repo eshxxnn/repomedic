@@ -158,6 +158,7 @@ class Finding(BaseModel):
     impact: str = ""
     suggested_fix: str = ""
     status: FindingStatus = "suspected"
+    proof_qualifier: str = ""  # "inferred_oracle_confirmed" = PROVEN* (provisional rule D60)
     validation_notes: list[str] = Field(default_factory=list)
     verification_dir: str | None = None
 

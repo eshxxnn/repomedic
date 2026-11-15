@@ -421,3 +421,18 @@ def test_reimporting_same_object_as_target_module_is_allowed(tmp_path):
     assert run("from uuid import uuid4\nimport json") == []  # same objects the module imports
     assert any("rebinds" in p for p in run("from json import dumps as uuid4"))  # different object -> tampering
     assert any("rebinds" in p for p in run("import os.path as json")) or any("forbidden" in p for p in run("import os.path as json"))
+
+
+
+@needs_docker
+@pytest.mark.parametrize("blind_answer, verdict, qualifier", [
+    ({"determined": True, "expected": {"kind": "value", "value": "True"}, "reasoning": "name says passing at 50"}, "reproduced", "inferred_oracle_confirmed"),
+    ({"determined": False, "expected": {"kind": "value", "value": "None"}, "reasoning": "unclear"}, "inconclusive", ""),
+])
+def test_weak_name_oracle_needs_independent_blind_agreement(tmp_path, blind_answer, verdict, qualifier):
+    # D60 (provisional): oracle = function name only. Promotion requires the blind check to agree.
+    out, _ = run_verify(tmp_path, spec(), f=finding(oracle_source="function_name"), blind=blind_answer)
+    v = json.loads((tmp_path / "ev" / "verdict.json").read_text())
+    assert out.verdict == verdict and v["proof_qualifier"] == qualifier and out.qualifier == qualifier
+    if qualifier:
+        assert "PROVEN* under a provisional rule" in out.reason

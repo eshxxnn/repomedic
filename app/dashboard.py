@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # for heatmap.py
 import treemap  # noqa: E402
 from heatmap import build_figure, legend_items  # noqa: E402
 
-from repomedic.artifacts import RunStore, list_runs  # noqa: E402
+from repomedic.artifacts import RunStore, is_paused, list_runs  # noqa: E402
 from repomedic.launch import launch_scan  # noqa: E402
 from repomedic.remote import RemoteError, looks_remote, parse_remote  # noqa: E402
 from repomedic.view import STATUS_LABEL, RunView, UnitView, build_run_view  # noqa: E402
@@ -174,8 +174,12 @@ def render_detail(uv: UnitView, store: RunStore) -> None:
     st.caption(f"{u.source_path} · lines {u.start_line}–{u.end_line} · {u.language} · {u.kind}")
 
     text, kind = HEADLINE[uv.status]
+    paused = is_paused(rec)
+    if paused:
+        text, kind = ("Not checked yet: the scan was paused before this code was inspected "
+                      "(Claude usage limit or interruption). Resume the run to check it.", "info")
     getattr(st, kind)(f"**{uv.status}: {text}**")
-    if rec is not None and rec.error_reason:
+    if rec is not None and rec.error_reason and not paused:
         st.markdown(f"Reason: `{rec.error_reason}`")
     if uv.stale_evidence:
         st.warning(f"{uv.stale_evidence} older evidence record(s) were ignored because the code has changed since.")
@@ -183,6 +187,9 @@ def render_detail(uv: UnitView, store: RunStore) -> None:
     lang = u.language if u.language in ("python", "javascript", "typescript", "java", "go", "rust", "c", "cpp") else None
     for n, f in enumerate(uv.findings, start=1):
         icon, label = FINDING_STATUS.get(f.status, ("", f.status))
+        if f.status == "reproduced" and f.proof_qualifier == "inferred_oracle_confirmed":
+            label = ("PROVEN*: RepoMedic ran the code and it failed as reported. *The correct behavior was inferred from the "
+                     "function's name (no documentation) and independently confirmed by a blind check. Provisional rule, under review.")
         with st.container(border=True):
             st.markdown(f"{icon} **Bug {n}: {f.description}**")
             st.caption(f"{label} · confidence: {f.confidence}")

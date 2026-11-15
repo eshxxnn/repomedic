@@ -696,3 +696,21 @@ it stops immediately with the reset time, and `repomedic scan --resume <run_id>`
 Resume button) finishes the same run later. Only the unfinished work is redone, and resuming is refused
 if the code changed in the meantime, since old and new evidence would describe different code.
 
+### Untestable code must not end a run (2026-11-15)
+The owner spotted a scan that ended after three X cells in a row. Those were actually the usage limit,
+but the underlying rule was still wrong: three hard units in a row (say, three huge functions that
+time out) could end a whole scan. New rule: **a unit's problem is the unit's problem.** It gets one
+retry, then an X with its reason, and the scan moves on. A run only stops for *system-wide* trouble,
+and only after checking: a free auth/CLI health check, or the *same* error on five different units
+in a row. Units cut off by a pause now show as "not checked yet" instead of failures.
+
+Interview angle: *distinguish local failures from systemic ones before reacting. Retry locally, verify
+systemically, and make every stop resumable.*
+
+### PROVEN\* (provisional rule, to revisit)
+For bugs where the only evidence of the correct behavior is the function's name (e.g. `identify_card`
+shouldn't call a "desktop.jpg" One Piece), a matching misbehavior is promoted to **PROVEN\*** only if
+the independent blind check, which sees just the signature and docs, reaches the same expectation.
+The asterisk stays visible. The weakness, to revisit: the blind judge is the same model family and
+also leans on the name, so agreement is real but not fully independent evidence.
+

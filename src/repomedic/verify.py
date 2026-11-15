@@ -592,6 +592,7 @@ class VerificationOutcome:
     reason: str
     evidence_dir: Path
     model_info: dict = field(default_factory=dict)
+    qualifier: str = ""  # e.g. "inferred_oracle_confirmed" for PROVEN* (D60, provisional)
 
 
 def _render_pytest(spec: ProbeSpec, module: str, finding: Finding) -> str:
@@ -729,7 +730,7 @@ def verify_finding(
             "executed": executed, "blocker": blocker, "blocker_label": BLOCKERS.get(blocker or "", None),
             "oracle_source": finding.oracle_source, "oracle_basis": finding.oracle_basis, **extra,
         }, indent=2, default=str))
-        return VerificationOutcome(verdict, reason, evidence_dir, dict(total_info))
+        return VerificationOutcome(verdict, reason, evidence_dir, dict(total_info), extra.get("proof_qualifier", ""))
 
     ok, why = sandbox_ready
     if not ok:  # fail closed, and don't spend a model call on a test we can't run
@@ -907,6 +908,13 @@ def verify_finding(
 
         grounded = oracle_grounded(spec, finding, oracle_source_text(file_lines, unit))
     verdict, reason = decide(spec, report, grounded, flavor)
+    # D60 (PROVISIONAL, review later): when the ONLY weakness is that the expected behavior is inferred from
+    # the function's name, a matching misbehavior can still be promoted IF the blind check independently agrees.
+    qualifier = ""
+    if verdict == "inconclusive" and not grounded[0] and grounded[1].startswith("weak oracle source"):
+        v2, r2 = decide(spec, report, (True, "weak oracle pending blind confirmation"), flavor)
+        if v2 == "reproduced":
+            verdict, reason, qualifier = "reproduced", r2, "weak_oracle_pending"
     if "import_error" in report:
         return finish(verdict, reason, executed=True, blocker="import_failed", attempts=total_attempts, setup_rounds=round_no + 1)
     blocker = "tampering" if "rejected as tampering" in reason else ("setup_failed" if failure else None)
@@ -923,15 +931,25 @@ def verify_finding(
         add_cost(blind_rec.get("model_info") or {})
         if blind_status == "disagree":
             judged = (blind_rec.get("response") or {}).get("expected", {})
-            verdict, reason = "inconclusive", (
+            verdict, reason, qualifier = "inconclusive", (
                 f"behavior matched the prediction, but an independent blind reading of the spec expects "
                 f"{judged.get('kind')} {judged.get('value')!s}, not {spec.bug.expected.value}; the claimed oracle may be misread"
-            )
+            ), ""
         elif blind_status == "error":
-            verdict, reason = "inconclusive", "behavior matched the prediction, but the blind oracle check failed to run"
+            verdict, reason, qualifier = "inconclusive", "behavior matched the prediction, but the blind oracle check failed to run", ""
+        elif qualifier == "weak_oracle_pending":
+            if blind_status == "agree":
+                qualifier = "inferred_oracle_confirmed"
+                reason += ("; the expected behavior was inferred from the function's name (weak evidence) and an independent "
+                           "blind check reached the same expectation: PROVEN* under a provisional rule (D60)")
+            else:
+                verdict, reason, qualifier = "inconclusive", (
+                    f"observed the predicted buggy behavior, but the expected behavior is only inferred from the function's "
+                    f"name and the blind check could not independently confirm it ({blind_status})"), ""
         elif blind_status == "undetermined":
             reason += "; blind spec check: documentation alone does not determine the outcome"
         else:
             reason += "; blind spec check agrees with the oracle expectation"
     return finish(verdict, reason, executed=True, blocker=blocker, oracle_grounding=grounded[1], blind_oracle=blind_status,
-                  observations=report, attempts=total_attempts, setup_rounds=round_no + 1, environment=env_desc)
+                  observations=report, attempts=total_attempts, setup_rounds=round_no + 1, environment=env_desc,
+                  proof_qualifier=qualifier)
