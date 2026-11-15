@@ -20,6 +20,8 @@ Docker readiness handling.
 
 ## Quick start
 
+**New here? Follow [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)**: prerequisites, setup check, first scan and troubleshooting.
+
 ```powershell
 uv sync
 uv run repomedic doctor --docker-probe        # Claude subscription auth + sandbox isolation check
@@ -47,6 +49,7 @@ Index → bounded context per function → Claude inspection → validation agai
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for diagrams.
 
 ## Docs
+- [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md): install, first scan, reading results, troubleshooting
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): system diagrams, verification flow, security boundaries
 - [docs/BUILD_JOURNAL.md](docs/BUILD_JOURNAL.md): what was built and why (learning log)
 - [DECISIONS.md](DECISIONS.md): decision log D1–D60 and deviations from the spec
