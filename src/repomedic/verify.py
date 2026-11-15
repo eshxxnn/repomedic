@@ -53,6 +53,7 @@ from .models import CodeUnit, Finding
 from .provider import Provider, ProviderCallError
 
 PROMPT_VERSION = "verify-v1"
+SUPPORTED_LANGUAGES = {"python"}  # languages with a sandbox harness so far (D40)
 RUNNER_PATH = Path(__file__).with_name("sandbox_runner.py")
 STRONG_ORACLES = {"docstring", "comment", "type_hint", "caller_usage", "callee_contract", "language_semantics"}
 QUOTE_CHECKED_ORACLES = {"docstring", "comment"}
@@ -556,6 +557,12 @@ def verify_finding(
             "oracle_source": finding.oracle_source, "oracle_basis": finding.oracle_basis, **extra,
         }, indent=2))
         return VerificationOutcome(verdict, reason, evidence_dir, model_info or {})
+
+    if unit.language not in SUPPORTED_LANGUAGES or unit.kind == "chunk":
+        # Honest gap (DECISIONS D40): per-language sandboxes/harnesses are being added; until then
+        # say so plainly and spend no model call.
+        what = "code chunks" if unit.kind == "chunk" else f"{unit.language} code"
+        return finish("inconclusive", f"verification not yet supported for {what}; finding remains an unverified hypothesis")
 
     ok, why = sandbox_ready
     if not ok:  # fail closed, and don't spend a model call on a test we can't run

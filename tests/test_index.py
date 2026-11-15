@@ -186,7 +186,8 @@ def test_tooling_dirs_skipped(tmp_path):
         write(tmp_path, f"{d}/junk.py", "def junk():\n    return 1\n")
     snap = index_repository(tmp_path)
     assert ids(snap) == ["app.py::f"]
-    assert all(e.reason == "skipped_dir" for e in snap.exclusions)
+    assert {e.path: e.reason for e in snap.exclusions}["node_modules/"] == "vendored"
+    assert all(e.reason == "skipped_dir" for e in snap.exclusions if e.path != "node_modules/")
 
 
 def test_secret_files_never_read_into_snapshot(tmp_path):

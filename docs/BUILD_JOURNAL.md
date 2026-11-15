@@ -445,3 +445,85 @@ What this means technically (to be designed next session):
 Open feedback: the heat map works, but it looks lacklustre, partly because the demo repo has only 3
 functions. To revisit alongside the language-agnostic work.
 
+### Settled design for the language-agnostic phase (2026-11-14)
+
+The owner's principle: **the code sets the order, not the language.** Start at the root, work down.
+Any repo can be scanned.
+
+**Why a folder walk instead of "run order" (execution order from entry points)?** This came up as an
+explicit question, and it's a good interview topic:
+1. **It protects the thesis.** RepoMedic exists because relevance-driven agents skip code. Ordering
+   by reachability is a subtler form of relevance: code wired up dynamically (decorators, reflection,
+   dependency injection, framework routing) looks unreachable and drifts to the end, and that's
+   exactly where bugs hide.
+2. **Run order needs per-language guesswork** (what's an entry point in Express vs Spring vs Django?).
+   The folder walk is identical for every language.
+3. **Predictable progress.** The heat map fills top-down, and the same repo always gives the same order.
+4. **Order only matters when a scan stops early** (e.g. a usage limit). Scoping a scan to a section
+   handles that better than clever ordering.
+5. **The call graph isn't wasted:** it decides *what the model sees* (callers/callees in the prompt),
+   while the walk decides *when* each function is inspected.
+
+**Sections:** top-level folders or folders with their own manifest (`package.json`, `go.mod`, …).
+Each can be scanned and verified separately; the heat map groups section → folder → file.
+
+**Any language:** tree-sitter parses 30+ languages without running code; unknown languages fall
+back to file-sized chunks, so nothing is silently skipped. Config, docs, lockfiles, generated and
+vendored code are excluded but listed.
+
+**Verification for any language:** detect the section's toolchain from its manifest, use a matching
+sandbox image, have the model write a small experiment program that prints JSON, and decide with the
+same deterministic logic. Most anti-false-positive guards are already language-neutral. The
+Python-only code checks are labelled as such. Dependency installation is opt-in and isolated
+(network only during install, never during experiments).
+
+---
+
+## Language-agnostic inventory: any repo can be scanned (2026-11-14)
+
+### What we built
+- `languages.py`: decides, for **every** file, either "code in language X" or "excluded because Y"
+  (config, docs, lockfile, generated/minified, binary, vendored, unrecognized). It also detects
+  sections from manifests (`package.json` → node, `go.mod` → go, ...).
+- `extract.py`: a **tree-sitter** extractor driven by one table. Each language just names its
+  function, container, call and import node types. 20 languages get function-level units.
+- Chunk fallback: code we can't split into functions (Dart, Elixir, Vue, SQL migrations, shell
+  scripts, ...) becomes `<chunk L1-80>` units, so it's still inspected. Nothing is silently skipped.
+- `extract_python.py`: the original Python logic, moved unchanged (so all earlier tests still pass).
+- `index.py`: now the language-neutral orchestrator: folder walk → classify → extract → link → sections.
+- Scans can be scoped: `repomedic scan <repo> --section frontend` (or the dashboard's Section field).
+
+### Observed results
+- 115 tests pass, including a polyglot fixture repo with 11 languages that checks walk order,
+  sections, units per language, links, chunks, stubs, exclusions and section-scoped scans.
+- **Real repos, indexing only (nothing sent anywhere):** `wrapped` → 844 units (JS/TS/SQL/Bash);
+  `onepiece-pregrade` → 42 units in 3 sections (Python/JS/PowerShell/Dockerfile); Streamlit's
+  source → 3,263 units. That last one found a bug in *our* tool first: bundled JavaScript produced
+  ~25,000 junk "functions". Minified-file detection now excludes them (listed as `generated`).
+- **Real Claude scan of the polyglot fixture:** 18/18 units inspected across 10 languages, 2
+  findings. A C signed-overflow edge case (technically real) and a Java "allows overdraft"
+  report (low confidence, likely a false positive since nothing says overdrafts are forbidden). Both
+  correctly stayed *unverified* because Java/C sandboxes don't exist yet.
+
+### Why tree-sitter
+It's the parser behind GitHub's code navigation and most modern editors: one library, one API,
+grammars for 100+ languages, and it **only parses**, never runs code. It's also error-tolerant: a
+file with a syntax error still produces a best-effort tree instead of crashing the inventory.
+
+### Why chunks
+"Any repo" can't mean "any repo, except the parts we don't understand". A chunk is a dumber unit
+than a function, but it means a Dart file or a SQL migration is *looked at* and shows up in the
+coverage map, instead of being quietly dropped from the denominator.
+
+### Why links are matched by name (and when they aren't)
+For Python we know module paths, so `from .stock import available` resolves exactly. For other
+languages we use a deliberately simple, language-neutral rule: a call `fmt(n)` links to a function
+named `fmt` in the same file, else in the same section and language, **only if there's exactly
+one**. Ambiguous names stay unresolved and are shown to the model as "calls not shown". Wrong context
+is worse than missing context.
+
+### Honest gaps (recorded in DECISIONS)
+- Verification exists only for Python so far; other languages say "not yet supported".
+- Top-level statements in files that also have functions aren't inspected yet.
+- No type inference anywhere, so `obj.method()` usually stays unresolved.
+

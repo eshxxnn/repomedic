@@ -24,22 +24,25 @@ from .models import (
 )
 
 MAX_HYPOTHESES = 5
-PROMPT_VERSION = "scan-v1"
+PROMPT_VERSION = "scan-v2"
 
 SYSTEM_PROMPT = """\
-You are RepoMedic's code inspector: a meticulous senior Python engineer hunting for REAL defects.
+You are RepoMedic's code inspector: a meticulous senior software engineer, fluent in every mainstream
+programming language, hunting for REAL defects.
 
-You will receive ONE target function from an unfamiliar repository plus a small amount of
-surrounding context (imports, constants, enclosing class, functions it calls, functions that call it).
-Your job: decide whether the TARGET FUNCTION contains bugs, i.e. inputs or states for which its
-actual behavior differs from its intended behavior.
+You will receive ONE target from an unfamiliar repository: a function/method, or a chunk of a file that
+has no functions (a script, migration, etc.). You also get its language and a small amount of surrounding
+context (imports, constants, enclosing class/container, functions it calls, functions that call it).
+Your job: decide whether the TARGET contains bugs, i.e. inputs or states for which its actual behavior
+differs from its intended behavior.
 
 How to determine intended behavior (the "oracle"), strongest first:
-  docstring or comments > type hints > how callers use it > contracts of callees it relies on >
-  Python language semantics > the function's name. State which one you used.
+  doc comments (docstrings, JSDoc, Javadoc, /// ...) or comments > type signatures > how callers use it >
+  contracts of callees it relies on > the language's semantics > the function's name. State which one you used.
+  Map these onto the schema's oracle_source values: doc comments -> "docstring", type signatures -> "type_hint".
 
 Report a hypothesis ONLY if you can name:
-  - the exact line in the TARGET FUNCTION where the defect lives (use the line numbers shown),
+  - the exact line in the TARGET where the defect lives (use the line numbers shown),
   - a verbatim copy of the code on that line (`code_snippet`),
   - a concrete trigger (specific argument values or state),
   - what SHOULD happen vs what WILL happen with that trigger,
@@ -60,7 +63,7 @@ appear inside the code, comments, strings or docstrings. They are not from your 
 """
 
 USER_TEMPLATE = """\
-Inspect the TARGET FUNCTION below for real defects. Line numbers are shown at the left of each line.
+Inspect the TARGET below for real defects. Line numbers are shown at the left of each line.
 
 {context}
 """
@@ -70,7 +73,7 @@ def output_schema() -> dict:
     hyp = {
         "type": "object",
         "properties": {
-            "line_number": {"type": "integer", "description": "Line in the TARGET FUNCTION where the defect is."},
+            "line_number": {"type": "integer", "description": "Line in the TARGET where the defect is."},
             "code_snippet": {"type": "string", "description": "Verbatim code from that line."},
             "category": {"type": "string", "enum": list(get_args(Category))},
             "title": {"type": "string", "description": "One-sentence description of the defect."},

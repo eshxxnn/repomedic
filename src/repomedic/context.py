@@ -29,6 +29,9 @@ DEFAULT_BUDGET_CHARS = 24_000  # roughly 6k tokens
 MAX_TARGET_CHARS = 12_000
 MAX_SECTION_CHARS = 4_000
 MAX_CALLERS = 3
+FENCE = {"python": "python", "javascript": "javascript", "typescript": "typescript", "tsx": "tsx", "java": "java",
+         "go": "go", "rust": "rust", "c": "c", "cpp": "cpp", "csharp": "csharp", "ruby": "ruby", "php": "php",
+         "kotlin": "kotlin", "swift": "swift", "scala": "scala", "bash": "bash", "lua": "lua", "sql": "sql"}
 
 
 @dataclass
@@ -114,9 +117,11 @@ def build_bounded_context(
 ) -> ContextPackage:
     root = Path(repo_root).resolve()
     lines = _file_lines(root, unit.source_path)
-    tree = ast.parse("\n".join(lines))  # parse only; never import
-    node = _find_node(tree, unit)
+    is_py = unit.language == "python" and unit.kind != "chunk"
+    tree = ast.parse("\n".join(lines)) if is_py else None  # parse only; never import
+    node = _find_node(tree, unit) if tree is not None else None
     file_rec = next(f for f in snapshot.files if f.source_path == unit.source_path)
+    fence = FENCE.get(unit.language, "")
 
     included: list[str] = []
     omitted: list[str] = []
@@ -124,10 +129,11 @@ def build_bounded_context(
     used = 0
 
     target_src, truncated = _clip(read_unit_source(root, unit), MAX_TARGET_CHARS)
+    what = "TARGET CODE CHUNK (part of a file with no function-level split)" if unit.kind == "chunk" else "TARGET FUNCTION"
     target = (
-        f"### TARGET FUNCTION  (inspect this one)\n"
-        f"file: {unit.source_path}\nunit: {unit.qualified_name}  lines {unit.start_line}-{unit.end_line}\n"
-        f"```python\n{_numbered(target_src, unit.start_line)}\n```"
+        f"### {what}  (inspect this one)\n"
+        f"file: {unit.source_path}\nlanguage: {unit.language}\nunit: {unit.qualified_name}  lines {unit.start_line}-{unit.end_line}\n"
+        f"```{fence}\n{_numbered(target_src, unit.start_line)}\n```"
     )
     sections.append(target)
     used += len(target)
@@ -146,14 +152,14 @@ def build_bounded_context(
         included.append(label)
 
     if file_rec.imports:
-        add("imports", f"### IMPORTS in {unit.source_path}\n```python\n" + "\n".join(file_rec.imports) + "\n```")
+        add("imports", f"### IMPORTS in {unit.source_path}\n```{fence}\n" + "\n".join(file_rec.imports) + "\n```")
     if node is not None:
         consts = _module_constants(tree, lines, node)
         if consts:
             add("module_constants", "### MODULE-LEVEL NAMES USED BY TARGET\n```python\n" + "\n".join(consts) + "\n```")
-    header = _class_header(tree, lines, unit)
+    header = _class_header(tree, lines, unit) if tree is not None else unit.container_header
     if header:
-        add("class_context", f"### ENCLOSING CLASS {unit.class_name}\n```python\n{header}\n```")
+        add("class_context", f"### ENCLOSING CONTAINER {unit.class_name}\n```{fence}\n{header}\n```")
 
     by_id = {u.unit_id: u for u in snapshot.units}
     for link in unit.static_links:
@@ -161,12 +167,12 @@ def build_bounded_context(
         if callee is None:
             continue
         src = read_unit_source(root, callee)
-        add(f"callee:{link}", f"### CALLEE {link}  (called by target)\n```python\n{_numbered(src, callee.start_line)}\n```")
+        add(f"callee:{link}", f"### CALLEE {link}  (called by target)\n```{FENCE.get(callee.language, '')}\n{_numbered(src, callee.start_line)}\n```")
 
     callers = [u for u in snapshot.units if unit.unit_id in u.static_links][:MAX_CALLERS]
     for caller in callers:
         src = read_unit_source(root, caller)
-        add(f"caller:{caller.unit_id}", f"### CALLER {caller.unit_id}  (calls target)\n```python\n{_numbered(src, caller.start_line)}\n```")
+        add(f"caller:{caller.unit_id}", f"### CALLER {caller.unit_id}  (calls target)\n```{FENCE.get(caller.language, '')}\n{_numbered(src, caller.start_line)}\n```")
 
     if unit.unresolved_calls:
         add("unresolved", "### CALLS NOT SHOWN (external, dynamic or unresolved)\n" + ", ".join(unit.unresolved_calls))

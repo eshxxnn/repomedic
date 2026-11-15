@@ -11,32 +11,44 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-UnitKind = Literal["function", "async_function", "method", "async_method"]
+UnitKind = Literal["function", "async_function", "method", "async_method", "chunk"]
+# "chunk": a line range of a file whose language has no function-level extractor (or a script with
+# no functions). Lets ANY code file be inspected instead of silently skipped.
 
 ExclusionReason = Literal[
-    "skipped_dir",  # tooling / vendored / virtualenv / hidden directories
+    "skipped_dir",  # tooling / build output / virtualenv / hidden directories
+    "vendored",  # third-party code checked into the repo (vendor/, third_party/, node_modules/)
     "test_code",  # test files and test directories (excluded unless --include-tests)
     "symlink",  # symlinks and junctions are never followed
     "outside_root",  # resolved path escapes the repository root
     "too_large",  # file above the size cap
-    "decode_error",  # not valid UTF-8
+    "decode_error",  # not valid UTF-8 text
+    "binary",  # binary file / asset
+    "non_code",  # config, data, docs, markup, styles
+    "lockfile",  # dependency lockfiles
+    "generated",  # generated or minified code
+    "unrecognized",  # text file that is not a known code type
     "possible_secret",  # filename or content looks like a credential
-    "syntax_error",  # ast.parse failed
-    "parse_error",  # other parser failure (recursion depth, etc.)
-    "stub",  # function body is only pass / ... / docstring / raise NotImplementedError
+    "syntax_error",  # parser failed (Python ast)
+    "parse_error",  # other parser failure
+    "stub",  # function body is empty / only pass / ... / raise NotImplementedError
+    "declaration_only",  # signature without a body (abstract/interface/prototype)
 ]
 
 
 class CodeUnit(BaseModel):
-    """One eligible function or method: the unit of inspection and one heat-map cell."""
+    """One eligible function, method or code chunk: the unit of inspection and one heat-map cell."""
 
     unit_id: str  # "<source_path>::<qualified_name>", unique within a snapshot
     source_path: str  # repo-relative, forward slashes
-    qualified_name: str  # e.g. "Cart.add_item"
+    qualified_name: str  # e.g. "Cart.add_item", "<anonymous@L12>", "<chunk L1-80>"
     kind: UnitKind
-    class_name: str | None = None
-    start_line: int  # first line incl. decorators (1-based)
-    def_line: int  # line of the `def` keyword
+    language: str = "python"
+    section: str = ""  # repo-relative section folder ("" = repository root)
+    class_name: str | None = None  # enclosing class/struct/impl/module path, if any
+    container_header: str | None = None  # first line(s) of the enclosing container, for context
+    start_line: int  # first line incl. decorators/annotations (1-based)
+    def_line: int  # line where the definition starts
     end_line: int
     sha256: str  # hash of the unit's exact source text
     static_links: list[str] = Field(default_factory=list)  # best-effort one-hop callees (unit_ids)
@@ -47,8 +59,25 @@ class FileRecord(BaseModel):
     source_path: str
     sha256: str
     line_count: int
+    language: str = "python"
+    section: str = ""
+    extractor: Literal["python_ast", "tree_sitter", "chunk"] = "python_ast"
     unit_ids: list[str] = Field(default_factory=list)
-    imports: list[str] = Field(default_factory=list)  # module-level import statements (context for the model)
+    imports: list[str] = Field(default_factory=list)  # import/include/use statements (context for the model)
+
+
+class Section(BaseModel):
+    """A separately scannable/verifiable part of the repo (e.g. backend/, frontend/)."""
+
+    path: str  # repo-relative folder; "" = root
+    manifests: list[str] = Field(default_factory=list)  # e.g. ["package.json"]
+    toolchain: str | None = None  # python / node / go / rust / jvm / dotnet / ruby / php / ...
+    languages: dict[str, int] = Field(default_factory=dict)  # language -> unit count
+    unit_count: int = 0
+
+    @property
+    def label(self) -> str:
+        return self.path or "(root)"
 
 
 class Exclusion(BaseModel):
@@ -66,8 +95,10 @@ class Snapshot(BaseModel):
     created_at: str
     include_tests: bool
     scope_cap: int | None
+    section_filter: str | None = None  # set when the scan was scoped to one section
+    sections: list[Section] = Field(default_factory=list)
     files: list[FileRecord]
-    units: list[CodeUnit]  # all eligible units, deterministic order (path, line)
+    units: list[CodeUnit]  # all eligible units in folder-walk order (root files, then folders depth-first)
     selected_unit_ids: list[str]  # first `scope_cap` eligible units (or all)
     exclusions: list[Exclusion]
 

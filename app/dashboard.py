@@ -56,15 +56,16 @@ launch = ss.launch
 scan_active = launch is not None and launch.running()
 
 with st.form("scan_form", border=True):
-    c1, c2, c3, c4 = st.columns([5, 1.3, 1.4, 1.6])
-    repo = c1.text_input("Local repository path", placeholder=r"C:\path\to\python\repo")
-    max_units = c2.number_input("Max functions", min_value=0, value=0, step=1, help="0 = all eligible functions")
+    c1, c1b, c2, c3, c4 = st.columns([4, 1.6, 1.2, 1.2, 1.6])
+    repo = c1.text_input("Local repository path", placeholder=r"C:\path\to\any\repo")
+    section = c1b.text_input("Section (optional)", placeholder="e.g. frontend", help="Scan only this folder of the repo")
+    max_units = c2.number_input("Max units", min_value=0, value=0, step=1, help="0 = all eligible functions/chunks")
     model = c3.selectbox("Model", ["sonnet", "haiku", "opus"], help="Claude model used via your subscription")
     provider = c4.selectbox("Provider", ["Claude (subscription)", "FAKE (plumbing test)"])
     c5, c6 = st.columns([3, 1])
     verify = c5.checkbox("Verify findings in the Docker sandbox", help="Runs generated experiments against the target code inside a locked-down container (no network, read-only).")
     submitted = c6.form_submit_button("Start Scan", type="primary", disabled=scan_active, width="stretch")
-    st.caption("Selected function source is sent to Claude through your subscription. Only scan code you're authorized to share.")
+    st.caption("Selected source code is sent to Claude through your subscription. Only scan code you're authorized to share.")
 
 if submitted and not scan_active:
     if not repo.strip() or not Path(repo.strip()).expanduser().is_dir():
@@ -72,7 +73,7 @@ if submitted and not scan_active:
     else:
         ss.launch = launch_scan(
             repo.strip(), RUNS_DIR, model=model, verify=verify, max_units=int(max_units) or None,
-            fake=provider.startswith("FAKE"),
+            fake=provider.startswith("FAKE"), section=section.strip() or None,
         )
         ss.run_id = ss.launch.run_id
         ss.selected_unit = None
