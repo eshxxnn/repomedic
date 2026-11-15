@@ -45,7 +45,6 @@ class ScanConfig:
     verify: bool = False  # only ever set from an explicit CLI flag / UI checkbox
     context_budget_chars: int = DEFAULT_BUDGET_CHARS
     run_id: str | None = None  # lets the dashboard know the run folder before the scan process starts
-    section: str | None = None  # scan only this repo-relative folder (e.g. "frontend")
 
 
 @dataclass
@@ -83,7 +82,7 @@ def scan_repository(
                   "reused_cache": fetched.reused_cache}
     else:
         repo_root = Path(config.repo_path).resolve()
-    snapshot = index_repository(repo_root, scope_cap=config.max_units, include_tests=config.include_tests, section=config.section)
+    snapshot = index_repository(repo_root, scope_cap=config.max_units, include_tests=config.include_tests)
     store = RunStore.create(config.runs_dir, config.run_id)
     store.write_snapshot(snapshot)
 

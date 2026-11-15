@@ -21,7 +21,7 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # for heatmap.py
 
-from heatmap import build_figure, build_treemap, legend_items, section_table  # noqa: E402
+from heatmap import build_figure, build_treemap, legend_items  # noqa: E402
 
 from repomedic.artifacts import RunStore, list_runs  # noqa: E402
 from repomedic.launch import launch_scan  # noqa: E402
@@ -57,10 +57,10 @@ launch = ss.launch
 scan_active = launch is not None and launch.running()
 
 with st.form("scan_form", border=True):
-    c1, c1b, c2, c3, c4 = st.columns([4, 1.6, 1.2, 1.2, 1.6])
+    c1, c2, c3, c4 = st.columns([5, 1.4, 1.2, 1.6])
     repo = c1.text_input("Repository (local path or URL)", placeholder=r"C:\path\to\repo  or  https://github.com/owner/repo")
-    section = c1b.text_input("Section (optional)", placeholder="e.g. frontend", help="Scan only this folder of the repo")
-    max_units = c2.number_input("Max units", min_value=0, value=0, step=1, help="0 = all eligible functions/chunks")
+    max_units = c2.number_input("Limit (functions)", min_value=0, value=0, step=1,
+                                help="Inspect only the first N functions/chunks, in folder order. 0 = all. Use it to keep a scan short.")
     model = c3.selectbox("Model", ["sonnet", "haiku", "opus"], help="Claude model used via your subscription")
     provider = c4.selectbox("Provider", ["Claude (subscription)", "FAKE (plumbing test)"])
     c5, c6 = st.columns([3, 1])
@@ -85,7 +85,7 @@ if submitted and not scan_active:
     else:
         ss.launch = launch_scan(
             repo.strip(), RUNS_DIR, model=model, verify=verify, max_units=int(max_units) or None,
-            fake=provider.startswith("FAKE"), section=section.strip() or None,
+            fake=provider.startswith("FAKE"),
         )
         ss.run_id = ss.launch.run_id
         ss.selected_unit = None
@@ -126,6 +126,30 @@ if picked != ss.run_id:
 # --------------------------------------------------------------------------- detail rendering
 
 
+HEADLINE = {
+    "U": ("Not looked at yet.", "info"),
+    "P": ("Being inspected right now…", "info"),
+    "I": ("Inspected. The AI found nothing it could back up with evidence. This is not a guarantee there are no bugs.", "success"),
+    "S": ("The AI suspects a problem here. It has not been proven by running the code.", "warning"),
+    "R": ("A problem was demonstrated: the code was run and misbehaved exactly as predicted.", "error"),
+    "X": ("The inspection failed, so this code was not actually checked.", "error"),
+}
+FINDING_STATUS = {
+    "reproduced": ("🔴", "Proven: the code was run and failed exactly as predicted"),
+    "confirmed": ("🔴", "Confirmed by an independent check"),
+    "suspected": ("🟠", "Suspected, not tested (verification was off for this scan)"),
+    "inconclusive": ("🟠", "Suspected, could not be tested"),
+    "error": ("🟠", "Suspected, the test attempt was rejected or broke"),
+    "not_reproduced": ("⚪", "Tested: the code behaved correctly, so the claim is not supported"),
+}
+ORACLE_SOURCE = {
+    "docstring": "the function's documentation", "comment": "a code comment", "type_hint": "the declared types",
+    "function_name": "the function's name (weak evidence)", "caller_usage": "how other code calls it",
+    "callee_contract": "what the functions it calls promise", "language_semantics": "how the language works",
+    "other": "other reasoning (weak evidence)",
+}
+
+
 def read_json(p: Path):
     try:
         return json.loads(p.read_text(encoding="utf-8"))
@@ -135,87 +159,109 @@ def read_json(p: Path):
 
 def render_detail(uv: UnitView, store: RunStore) -> None:
     u = uv.unit
-    st.subheader(u.qualified_name)
-    st.markdown(f"`{u.source_path}:{u.start_line}-{u.end_line}` · {u.kind}")
-    st.markdown(f"**View status:** {uv.status} — {STATUS_LABEL[uv.status]}")
     rec = uv.inspection
-    st.markdown(f"**Inspection:** {rec.inspection_status if rec else 'unseen'}")
+    st.subheader(u.qualified_name)
+    st.caption(f"{u.source_path} · lines {u.start_line}–{u.end_line} · {u.language} · {u.kind}")
+
+    text, kind = HEADLINE[uv.status]
+    getattr(st, kind)(f"**{uv.status}: {text}**")
+    if rec is not None and rec.error_reason:
+        st.markdown(f"Reason: `{rec.error_reason}`")
     if uv.stale_evidence:
-        st.warning(f"{uv.stale_evidence} evidence record(s) ignored: they belong to a different code version.")
+        st.warning(f"{uv.stale_evidence} older evidence record(s) were ignored because the code has changed since.")
+
+    if rec is not None and rec.summary:
+        st.markdown("**What the AI checked**")
+        st.markdown(rec.summary)
+
+    if uv.findings:
+        st.markdown(f"**Findings ({len(uv.findings)})**")
+    for f in uv.findings:
+        icon, label = FINDING_STATUS.get(f.status, ("", f.status))
+        with st.container(border=True):
+            st.markdown(f"{icon} **{f.description}**")
+            st.caption(f"{label} · confidence: {f.confidence} · {f.category.replace('_', ' ')}")
+            st.markdown(f"**Where:** line {f.line_number}")
+            st.code(f.code_snippet, language=u.language if u.language in ("python", "javascript", "typescript", "java", "go", "rust", "c", "cpp") else None)
+            st.markdown(
+                f"**The claim:** when *{f.trigger}*, it should **{f.expected_behavior.rstrip('.')}**, "
+                f"but it will **{f.predicted_actual_behavior.rstrip('.')}**."
+            )
+            st.markdown(f"**Why it should:** {f.oracle_basis}  \n*(based on {ORACLE_SOURCE.get(f.oracle_source, f.oracle_source)})*")
+            if f.verification_dir:
+                render_verification(store.dir / f.verification_dir)
+            elif f.status == "suspected":
+                st.caption("Tick \"Verify findings\" when starting a scan to have RepoMedic try to prove or disprove this.")
+
+    if rec is not None and rec.rejected:
+        with st.expander(f"{len(rec.rejected)} claim(s) thrown out: they didn't match the real source code"):
+            for r in rec.rejected:
+                st.markdown(f"- line {r.hypothesis.line_number}: {r.hypothesis.title}  \n  *why rejected: {r.reason}*")
+
     if rec is not None:
-        if rec.error_reason:
-            st.error(rec.error_reason)
-        if rec.summary:
-            st.markdown(f"**Inspector's summary:** {rec.summary}")
+        for cid in rec.context_ids:
+            cp = store.context_path(cid)
+            if cp.exists():
+                with st.expander("What the AI was shown (the code and its surroundings)"):
+                    st.code(cp.read_text(encoding="utf-8"))
         mi = rec.model_info or {}
         if mi:
             st.caption(
-                f"model: {', '.join(mi.get('models_used') or [mi.get('requested_model', '?')])} · {mi.get('duration_s', '?')}s · "
-                f"prompt {mi.get('prompt_version', '?')} · context: {', '.join(mi.get('context_included', []))}"
-                + (f" · omitted: {', '.join(mi['context_omitted'])}" if mi.get("context_omitted") else "")
+                f"Model: {', '.join(mi.get('models_used') or [mi.get('requested_model', '?')])} · {mi.get('duration_s', '?')}s · "
+                f"prompt {mi.get('prompt_version', '?')}"
             )
-        for cid in rec.context_ids:
-            p = store.context_path(cid)
-            if p.exists():
-                with st.expander("Exact context sent to the model (includes the function source)"):
-                    st.code(p.read_text(encoding="utf-8"), language="python")
-    elif u.static_links or u.unresolved_calls:
-        st.caption(f"links: {', '.join(u.static_links) or 'none'}")
 
-    st.markdown(f"#### Findings ({len(uv.findings)})")
-    if rec is not None and rec.inspection_status == "completed" and not uv.findings:
-        st.markdown("No hypothesis was reported. *Inspected does not mean bug-free.*")
-    for f in uv.findings:
-        badge = {"reproduced": "🔴", "confirmed": "🔴", "suspected": "🟠", "inconclusive": "🟠", "error": "🟠", "not_reproduced": "⚪"}.get(f.status, "")
-        with st.container(border=True):
-            st.markdown(f"{badge} **{f.status.upper()}** · line {f.line_number} · {f.category} · confidence {f.confidence}")
-            st.markdown(f"**{f.description}**")
-            st.code(f.code_snippet, language="python")
-            st.markdown(f"- **Trigger:** {f.trigger}\n- **Expected:** {f.expected_behavior}\n- **Predicted actual:** {f.predicted_actual_behavior}\n"
-                        f"- **Oracle ({f.oracle_source}):** {f.oracle_basis}")
-            for note in f.validation_notes:
-                st.caption(note)
-            if f.verification_dir:
-                render_verification(store.dir / f.verification_dir)
-    if rec is not None and rec.rejected:
-        with st.expander(f"Rejected hypotheses ({len(rec.rejected)}) — failed source validation"):
-            for r in rec.rejected:
-                st.markdown(f"- line {r.hypothesis.line_number}: {r.hypothesis.title} — *{r.reason}*")
+
+def _outcome(o: dict | None) -> str:
+    if not o:
+        return "—"
+    if o.get("kind"):  # an expectation from the experiment
+        return f"returns {o.get('value')}" if o["kind"] == "value" else f"raises {o.get('value')}"
+    if o.get("outcome") == "value":
+        return f"returned {o.get('repr')}"
+    if o.get("outcome") == "raised":
+        return f"raised {o.get('exc_type')}"
+    if o.get("outcome") == "setup_error":
+        return f"setup failed ({o.get('exc_type')})"
+    return str(o.get("outcome", "—"))
 
 
 def render_verification(vdir: Path) -> None:
     verdict = read_json(vdir / "verdict.json") or {}
-    st.markdown(f"**Verification verdict:** `{verdict.get('verdict', '?')}`, decided by {verdict.get('decided_by', '?')}")
-    if verdict.get("reason"):
-        st.markdown(f"> {verdict['reason']}")
-    tabs = st.tabs(["Experiment", "Observed", "Blind oracle", "Sandbox run", "pytest equivalent"])
-    with tabs[0]:
-        spec = read_json(vdir / "probe_spec.json")
-        st.json(spec) if spec else st.caption("no experiment (see verdict)")
-    with tabs[1]:
-        obs = read_json(vdir / "observations.json")
-        st.json(obs) if obs else st.caption("not executed")
-    with tabs[2]:
+    st.markdown(f"**Verification:** {verdict.get('reason', 'no verdict recorded')}")
+    spec = read_json(vdir / "probe_spec.json")
+    obs = read_json(vdir / "observations.json") or {}
+    probes = {p.get("name"): p for p in obs.get("probes", [])}
+    if spec and spec.get("testable") and spec.get("bug", {}).get("call"):
+        rows = [
+            {"check": "Sanity check (should be fine)", "call": spec["control"]["call"],
+             "docs say": _outcome(spec["control"]["expected"]), "if the bug is real": "same", "actually": _outcome(probes.get("control"))},
+            {"check": "Bug check", "call": spec["bug"]["call"], "docs say": _outcome(spec["bug"]["expected"]),
+             "if the bug is real": _outcome(spec["bug"]["predicted_actual"]), "actually": _outcome(probes.get("bug"))},
+        ]
+        st.dataframe(rows, hide_index=True, width="stretch")
+        st.caption("\"Proven\" requires: the sanity check matches the docs, AND the bug check does exactly what the claim "
+                   "predicted, AND an independent reading of the docs agrees with the expected result.")
+    with st.expander("Technical evidence"):
         blind = read_json(vdir / "blind_oracle.json")
         if blind:
-            st.markdown(f"status: **{blind.get('status')}**")
+            st.markdown(f"**Independent docs check:** {blind.get('status')}. A separate AI saw only the function's "
+                        "signature and documentation (not the code, not the claim) and was asked what the call should return.")
             st.json(blind.get("response") or {})
-            with st.expander("What the blind judge saw"):
-                st.code(blind.get("prompt", ""))
-        else:
-            st.caption("only run when a result would be marked reproduced")
-    with tabs[3]:
         ex = read_json(vdir / "execution.json")
         if ex:
+            st.markdown("**Sandbox run** (Docker: no network, read-only code, not root, time-limited)")
             st.code(" ".join(ex.get("command", [])), language="bash")
             st.caption(f"exit code {ex.get('returncode')} · timed out: {ex.get('timed_out')}")
-            st.text_area("stdout", ex.get("stdout_tail", ""), height=120, disabled=True)
-            st.text_area("stderr", ex.get("stderr_tail", ""), height=80, disabled=True)
-        else:
-            st.caption("not executed")
-    with tabs[4]:
+            if ex.get("stderr_tail"):
+                st.text(ex["stderr_tail"][-1500:])
+        if spec:
+            st.markdown("**Experiment as written by the AI**")
+            st.json(spec)
         t = vdir / "test_repro.py"
-        st.code(t.read_text(encoding="utf-8"), language="python") if t.exists() else st.caption("n/a")
+        if t.exists():
+            st.markdown("**Equivalent test file** (for a human to re-run)")
+            st.code(t.read_text(encoding="utf-8"), language="python")
 
 
 # --------------------------------------------------------------------------- run view (re-reads artifacts)
@@ -272,7 +318,7 @@ def show_run() -> None:
         layout = st.radio("Map layout", ["Treemap (sized by lines of code)", "Grid (one row per file)"], horizontal=True,
                           label_visibility="collapsed", key="map_layout")
         if layout.startswith("Treemap"):
-            st.caption("Click a section/folder/file to zoom in; use the path bar to zoom out. Pick a function on the right for details.")
+            st.caption("Click a folder or file to zoom in; use the path bar on top to zoom out. Pick a function on the right for details.")
             st.plotly_chart(build_treemap(view, MODE, ss.selected_unit), key=f"tree-{m.run_id}", width="stretch",
                             config={"displayModeBar": False})
         else:
@@ -287,10 +333,6 @@ def show_run() -> None:
                 if pick and pick != ss.last_chart_pick:
                     ss.last_chart_pick = pick
                     ss.selected_unit = pick
-        if len({uv.unit.section for uv in view.units}) > 1:
-            st.markdown("##### Coverage by section")
-            st.dataframe(section_table(view), width="stretch", hide_index=True,
-                         column_order=["section", "units", "inspected", "coverage", "S", "R", "X", "languages"])
         excl = view.snapshot.exclusions
         with st.expander(f"Not in the map: {len(excl)} exclusion(s), {m.eligible_units - m.selected_units} eligible but outside scope cap"):
             if excl:

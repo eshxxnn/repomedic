@@ -44,7 +44,6 @@ class CodeUnit(BaseModel):
     qualified_name: str  # e.g. "Cart.add_item", "<anonymous@L12>", "<chunk L1-80>"
     kind: UnitKind
     language: str = "python"
-    section: str = ""  # repo-relative section folder ("" = repository root)
     class_name: str | None = None  # enclosing class/struct/impl/module path, if any
     container_header: str | None = None  # first line(s) of the enclosing container, for context
     start_line: int  # first line incl. decorators/annotations (1-based)
@@ -60,24 +59,9 @@ class FileRecord(BaseModel):
     sha256: str
     line_count: int
     language: str = "python"
-    section: str = ""
     extractor: Literal["python_ast", "tree_sitter", "chunk"] = "python_ast"
     unit_ids: list[str] = Field(default_factory=list)
     imports: list[str] = Field(default_factory=list)  # import/include/use statements (context for the model)
-
-
-class Section(BaseModel):
-    """A separately scannable/verifiable part of the repo (e.g. backend/, frontend/)."""
-
-    path: str  # repo-relative folder; "" = root
-    manifests: list[str] = Field(default_factory=list)  # e.g. ["package.json"]
-    toolchain: str | None = None  # python / node / go / rust / jvm / dotnet / ruby / php / ...
-    languages: dict[str, int] = Field(default_factory=dict)  # language -> unit count
-    unit_count: int = 0
-
-    @property
-    def label(self) -> str:
-        return self.path or "(root)"
 
 
 class Exclusion(BaseModel):
@@ -95,8 +79,6 @@ class Snapshot(BaseModel):
     created_at: str
     include_tests: bool
     scope_cap: int | None
-    section_filter: str | None = None  # set when the scan was scoped to one section
-    sections: list[Section] = Field(default_factory=list)
     files: list[FileRecord]
     units: list[CodeUnit]  # all eligible units in folder-walk order (root files, then folders depth-first)
     selected_unit_ids: list[str]  # first `scope_cap` eligible units (or all)

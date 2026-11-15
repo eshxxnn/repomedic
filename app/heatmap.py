@@ -78,8 +78,8 @@ def legend_items(mode: str = "light") -> list[tuple[str, str, str]]:
 
 # --------------------------------------------------------------------------- treemap (default view)
 
-CONTAINER_FILL = {"light": {"section": "#f3f2ee", "dir": "#ebeae4", "file": "#e1e0d9"},
-                  "dark": {"section": "#262624", "dir": "#2c2c2a", "file": "#383835"}}
+CONTAINER_FILL = {"light": {"root": "#f3f2ee", "dir": "#ebeae4", "file": "#e1e0d9"},
+                  "dark": {"root": "#262624", "dir": "#2c2c2a", "file": "#383835"}}
 
 
 def _short(name: str) -> str:
@@ -87,13 +87,14 @@ def _short(name: str) -> str:
 
 
 def build_treemap(view: RunView, mode: str = "light", selected_unit_id: str | None = None) -> go.Figure:
-    """Section → folder → file → unit, leaves sized by line count and colored by status letter.
+    """Repository → folders → file → unit, leaves sized by line count and colored by status letter.
 
     Containers stay neutral (status lives on the leaves only) so a red block always means a
     reproduced finding in THAT function, never "something somewhere below".
     """
     pal = PALETTE.get(mode, PALETTE["light"])
     fills = CONTAINER_FILL.get(mode, CONTAINER_FILL["light"])
+    repo_label = view.manifest.repo_root.rstrip("/").split("/")[-1] or "repository"
     ids: list[str] = []
     labels: list[str] = []
     parents: list[str] = []
@@ -125,15 +126,12 @@ def build_treemap(view: RunView, mode: str = "light", selected_unit_id: str | No
 
     for uv in view.units:
         u = uv.unit
-        sec = u.section
-        sec_id = f"sec:{sec}"
-        if sec_id not in node_index:
-            add(sec_id, sec or "(root)", "", fills["section"], "")
-        rel_in_sec = u.source_path[len(sec) + 1 :] if sec and u.source_path.startswith(sec + "/") else u.source_path
-        parts = rel_in_sec.split("/")
-        parent = sec_id
-        chain = [sec_id]
-        acc = sec
+        if "root" not in node_index:
+            add("root", repo_label, "", fills["root"], "")
+        parts = u.source_path.split("/")
+        parent = "root"
+        chain = ["root"]
+        acc = ""
         for folder in parts[:-1]:
             acc = f"{acc}/{folder}" if acc else folder
             dir_id = f"dir:{acc}"
@@ -161,7 +159,8 @@ def build_treemap(view: RunView, mode: str = "light", selected_unit_id: str | No
         i = node_index[node_id]
         done = c.get("I", 0) + c.get("S", 0) + c.get("R", 0)
         tally = " · ".join(f"{s} {c[s]}" for s in STATUS_ORDER if c.get(s))
-        hover[i] = f"<b>{ids[i].split(':', 1)[1] or '(root)'}</b><br>{done}/{c['n']} units inspected<br>{tally}"
+        name = repo_label if node_id == "root" else ids[i].split(":", 1)[1]
+        hover[i] = f"<b>{name}</b><br>{done}/{c['n']} units inspected<br>{tally}"
         labels[i] = f"{labels[i]}  ({done}/{c['n']})"
 
     leaf_ink = [pal["ink"].get(lbl.split(" ", 1)[0], pal["text"]) if cid else pal["text"] for lbl, cid in zip(labels, custom)]
@@ -175,22 +174,3 @@ def build_treemap(view: RunView, mode: str = "light", selected_unit_id: str | No
     fig.update_layout(height=max(420, min(900, 18 * len(view.units) + 300)), margin={"l": 4, "r": 4, "t": 28, "b": 4},
                       paper_bgcolor="rgba(0,0,0,0)")
     return fig
-
-
-def section_table(view: RunView) -> list[dict]:
-    rows: dict[str, dict] = {}
-    for uv in view.units:
-        r = rows.setdefault(uv.unit.section or "(root)", {"section": uv.unit.section or "(root)", "units": 0, "inspected": 0,
-                                                          "S": 0, "R": 0, "X": 0, "languages": set()})
-        r["units"] += 1
-        r["inspected"] += uv.status in ("I", "S", "R")
-        r["S"] += uv.status == "S"
-        r["R"] += uv.status == "R"
-        r["X"] += uv.status == "X"
-        r["languages"].add(uv.unit.language)
-    out = []
-    for r in rows.values():
-        r["coverage"] = f"{100 * r['inspected'] / r['units']:.0f}%"
-        r["languages"] = ", ".join(sorted(r["languages"]))
-        out.append(r)
-    return out

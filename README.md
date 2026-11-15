@@ -13,7 +13,7 @@ uv sync
 uv run repomedic doctor --docker-probe        # Claude Code subscription auth + sandbox isolation check
 uv run repomedic doctor --smoke               # one tiny model call (no code sent)
 uv run repomedic index fixtures/polyglot --list   # import-free inventory of a multi-language repo
-uv run repomedic scan fixtures/polyglot --section frontend   # scan one section
+uv run repomedic scan https://github.com/owner/repo --max-units 20   # scan a GitHub repo (first 20 functions)
 uv run repomedic scan fixtures/dev             # real AI scan (uses your Claude subscription)
 uv run repomedic scan fixtures/dev --verify    # + reproduce findings in the locked-down Docker sandbox
 uv run repomedic scan fixtures/dev --fake      # plumbing test only, no AI

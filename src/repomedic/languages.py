@@ -1,4 +1,4 @@
-"""File classification, language detection and section detection. Language-neutral.
+"""File classification and language detection. Language-neutral.
 
 Every file found by the folder walk gets exactly one outcome:
   * code  → (language, extractor): python_ast | tree_sitter | chunk

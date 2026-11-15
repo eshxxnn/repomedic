@@ -95,7 +95,6 @@ def index_cmd(
     include_tests: bool = typer.Option(False, help="Also inventory test files/directories."),
     out: Path | None = typer.Option(None, help="Write the full snapshot JSON here."),
     list_units: bool = typer.Option(False, "--list", help="Print every eligible unit."),
-    section: str | None = typer.Option(None, help="Only this repo-relative folder."),
 ) -> None:
     """Inventory code units in any language WITHOUT importing or running any target code. Accepts a URL too."""
     from .remote import fetch_repo, looks_remote
@@ -105,7 +104,7 @@ def index_cmd(
             fetched = fetch_repo(str(repo), Path("runs") / "_repos")
             typer.echo(f"Fetched    : {fetched.label}" + (" (cached)" if fetched.reused_cache else ""))
             repo = fetched.path
-        snap = index_repository(repo, scope_cap=max_units, include_tests=include_tests, section=section)
+        snap = index_repository(repo, scope_cap=max_units, include_tests=include_tests)
     except (IndexError_, RemoteError) as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2)
@@ -119,8 +118,6 @@ def index_cmd(
     typer.echo("Excluded   : " + (", ".join(f"{r}={n}" for r, n in sorted(reasons.items())) or "none"))
     langs = Counter(u.language for u in snap.units)
     typer.echo("Languages  : " + (", ".join(f"{lang}={n}" for lang, n in langs.most_common()) or "none"))
-    typer.echo("Sections   : " + ", ".join(
-        f"{s.label} [{s.toolchain or '-'}] {s.unit_count} units" for s in snap.sections) if snap.sections else "Sections   : none")
     if list_units:
         selected = set(snap.selected_unit_ids)
         for u in snap.units:
@@ -143,7 +140,6 @@ def scan(
     fake: bool = typer.Option(False, help="Use the FAKE provider (plumbing test only; not AI output)."),
     verify: bool = typer.Option(False, help="Attempt to reproduce each finding in the restricted Docker sandbox (runs target code in a container)."),
     run_id: str | None = typer.Option(None, hidden=True, help="Pre-assigned run id (used by the dashboard)."),
-    section: str | None = typer.Option(None, help="Scan only this repo-relative folder, e.g. 'frontend' (see `repomedic index`)."),
 ) -> None:
     """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
     from .engine import ScanConfig, scan_repository
@@ -167,7 +163,7 @@ def scan(
 
     try:
         store = scan_repository(
-            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id, section=section),
+            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id),
             progress_callback=on_progress,
             provider=provider,
         )

@@ -566,3 +566,31 @@ function's block **sized by its number of lines** and colored by status (letter 
 Lesson: test fixtures written by the same person who wrote the guards pass easily. Real code is
 where the false rejections show up. That's why QA on unfamiliar repos matters.
 
+---
+
+## Simplification: no sections, a clearer detail panel (2026-11-15)
+
+**Sections removed.** The owner decided sections weren't pulling their weight, in the UI or in the
+project. That's a fair call: the folder walk already orders the scan top-down, folders already show
+structure in the treemap, and a "section" was mostly a second name for "top-level folder". One
+less concept to explain. The only thing sections did under the hood was scope call-link matching;
+that now uses folders: same file → same folder → whole repo, linking only on a unique match.
+
+**What "Limit (functions)" means** (formerly "Max units"): inspect only the first N functions/chunks
+in folder-walk order, then stop. 0 means all. Useful to keep a scan short or within usage limits.
+The coverage numbers stay honest: "Eligible" is everything that *could* be inspected, "Inspected
+x/N" counts only the N you selected, and the rest are listed as "outside the limit", never as
+inspected.
+
+**Function detail panel, rewritten in plain language.** The old panel showed raw internals (JSON
+tabs, status codes). The new one answers the reader's actual questions, in order:
+1. *What is this and what happened?* A one-line headline per status (e.g. "Inspected. The AI found
+   nothing it could back up with evidence. This is not a guarantee there are no bugs.").
+2. *What did the AI look at?* Its own summary of what it checked.
+3. *What does it claim?* "When **X**, it should **Y**, but it will **Z**", plus *why it should*
+   (which documentation or contract says so).
+4. *Was it proven?* One sentence, plus a two-row table: the sanity check and the bug check, each with
+   "docs say / if the bug is real / actually happened".
+5. Everything technical (blind-judge answer, Docker command, raw experiment, test file) sits in a
+   single "Technical evidence" expander for anyone who wants to audit it.
+

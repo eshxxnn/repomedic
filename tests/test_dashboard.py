@@ -167,7 +167,7 @@ def test_selecting_function_shows_its_detail(app_env):
     fn_box.set_value("demo_math/grades.py::is_valid_score").run()
     assert not at.exception
     assert any(s.value == "is_valid_score" for s in at.subheader)
-    assert any("Inspected does not mean bug-free" in m.value for m in at.markdown)
+    assert any("not a guarantee there are no bugs" in m.value for m in at.success)
 
 
 def test_start_scan_button_launches_exactly_one_scan(app_env):
@@ -198,7 +198,7 @@ def test_start_scan_rejects_missing_path(app_env):
 
 
 def test_treemap_hierarchy_sizes_and_neutral_containers(tmp_path):
-    from heatmap import CONTAINER_FILL, PALETTE, build_treemap, section_table
+    from heatmap import CONTAINER_FILL, PALETTE, build_treemap
     from polyglot_fixture import build as build_poly
 
     repo = build_poly(tmp_path / "poly")
@@ -216,10 +216,9 @@ def test_treemap_hierarchy_sizes_and_neutral_containers(tmp_path):
     u = v.units[0].unit
     assert values[idx[f"unit:{u.unit_id}"]] == u.end_line - u.start_line + 1  # sized by lines
     assert parents[idx["file:frontend/src/cart.ts"]] == "dir:frontend/src"
-    assert parents[idx["sec:frontend"]] == ""
+    assert parents[idx["dir:frontend/src"]] == "dir:frontend" and parents[idx["dir:frontend"]] == "root"
+    assert parents[idx["file:setup.sh"]] == "root" and parents[idx["root"]] == ""
     colors = list(t.marker.colors)
-    assert colors[idx["sec:frontend"]] == CONTAINER_FILL["light"]["section"]  # containers never carry status color
+    assert colors[idx["dir:frontend"]] == CONTAINER_FILL["light"]["dir"]  # containers never carry status color
     assert colors[idx[f"unit:{u.unit_id}"]] == PALETTE["light"]["I"]
     assert all(lbl.split(" ", 1)[0] in "UPISRX" for lbl, i in zip(t.labels, ids) if i.startswith("unit:"))
-    rows = {r["section"]: r for r in section_table(v)}
-    assert rows["frontend"]["units"] == 5 and rows["frontend"]["coverage"] == "100%"

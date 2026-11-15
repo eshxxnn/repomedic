@@ -2,8 +2,6 @@
 
 * **Folder walk** (DECISIONS D37): root-level files first, then each folder completed depth-first
   before the next, alphabetical throughout. Language never affects order.
-* **Sections** (D38): the nearest ancestor folder with a manifest (package.json, go.mod, ...);
-  if a repo has no manifests at all, each top-level folder is a section.
 * **Every file gets an outcome** (D39): code → units via python_ast / tree_sitter / chunk
   extractor; everything else is an exclusion with a reason. Nothing is silently skipped.
 * Target code is only ever *parsed*, never imported or executed.
@@ -14,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -22,9 +19,9 @@ from pathlib import Path, PurePosixPath
 from .extract import TS_SPECS, RawUnit, extract_chunks, extract_tree_sitter, parser_available
 from .extract_python import PyFile, parse_python, resolve_python_links
 from .languages import (
-    SKIP_DIRS, TEST_DIR_NAMES, VENDORED_DIRS, classify, is_test_file, manifest_toolchain,
+    SKIP_DIRS, TEST_DIR_NAMES, VENDORED_DIRS, classify, is_test_file,
 )
-from .models import CodeUnit, Exclusion, FileRecord, Section, Snapshot
+from .models import CodeUnit, Exclusion, FileRecord, Snapshot
 
 MAX_FILE_BYTES = 1_000_000
 MAX_UNRESOLVED_PER_UNIT = 50
@@ -79,7 +76,7 @@ class _Candidate:
     rel: str
 
 
-def _walk(root: Path, include_tests: bool, exclusions: list[Exclusion], manifests: dict[str, list[str]]):
+def _walk(root: Path, include_tests: bool, exclusions: list[Exclusion]):
     """os.walk top-down with sorted, pruned dirs = root files first, then folders depth-first, alphabetical."""
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         d = Path(dirpath)
@@ -101,9 +98,6 @@ def _walk(root: Path, include_tests: bool, exclusions: list[Exclusion], manifest
                 kept.append(name)
         dirnames[:] = kept
 
-        found = [n for n in sorted(filenames) if manifest_toolchain(n)]
-        if found:
-            manifests[rel_dir] = found
         for name in sorted(filenames):
             p = d / name
             rel = f"{rel_dir}/{name}" if rel_dir else name
@@ -116,36 +110,20 @@ def _walk(root: Path, include_tests: bool, exclusions: list[Exclusion], manifest
             yield _Candidate(p, rel)
 
 
-def _section_of(rel: str, manifest_dirs: list[str]) -> str:
-    parent = PurePosixPath(rel).parent.as_posix()
-    parent = "" if parent == "." else parent
-    if manifest_dirs:
-        best = ""
-        for m in manifest_dirs:
-            if m == "" or parent == m or parent.startswith(m + "/"):
-                if len(m) >= len(best):
-                    best = m
-        if best or "" in manifest_dirs:
-            return best
-    return parent.split("/")[0] if parent else ""
-
-
 # --------------------------------------------------------------------------- main entry
 
 
 def index_repository(
-    repo_root: Path | str, scope_cap: int | None = None, include_tests: bool = False, section: str | None = None,
+    repo_root: Path | str, scope_cap: int | None = None, include_tests: bool = False,
 ) -> Snapshot:
     if scope_cap is not None and scope_cap < 1:
         raise IndexError_("scope_cap must be >= 1")
     root = _validate_root(Path(repo_root))
-    section = (section or "").strip().strip("/").replace("\\", "/") or None
     exclusions: list[Exclusion] = []
-    manifests: dict[str, list[str]] = {}
 
     # Pass 1: walk + classify + read (walk order is preserved in `files_in_order`).
     files_in_order: list[tuple[_Candidate, str, str, bytes]] = []  # (cand, language, text, raw)
-    for cand in _walk(root, include_tests, exclusions, manifests):
+    for cand in _walk(root, include_tests, exclusions):
         name = PurePosixPath(cand.rel).name
         if not include_tests and is_test_file(name):
             exclusions.append(Exclusion(path=cand.rel, reason="test_code"))
@@ -178,8 +156,6 @@ def index_repository(
             continue
         files_in_order.append((cand, value, text, raw))
 
-    manifest_dirs = sorted(manifests)
-
     # Pass 2: extract units per file.
     files: list[FileRecord] = []
     units: list[CodeUnit] = []
@@ -189,10 +165,9 @@ def index_repository(
 
     for cand, lang, text, raw in files_in_order:
         rel = cand.rel
-        sec = _section_of(rel, manifest_dirs)
         lines = text.splitlines()
         record = FileRecord(source_path=rel, sha256=hashlib.sha256(raw).hexdigest(), line_count=len(lines),
-                            language=lang, section=sec)
+                            language=lang)
         raw_units: list[RawUnit] = []
         py_nodes: list = []
         pf: PyFile | None = None
@@ -241,7 +216,7 @@ def index_repository(
             src = "\n".join(lines[r.start_line - 1 : r.end_line])
             unit = CodeUnit(
                 unit_id=f"{rel}::{unique}", source_path=rel, qualified_name=unique, kind=r.kind, language=lang,
-                section=sec, class_name=r.class_name, container_header=r.container_header,
+                class_name=r.class_name, container_header=r.container_header,
                 start_line=r.start_line, def_line=r.def_line, end_line=r.end_line,
                 sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
             )
@@ -260,18 +235,10 @@ def index_repository(
             pyfiles.append(pf)
         files.append(record)
 
-    # Pass 3: links. Python: module-aware. Others: name match, same file first, then same section+language.
+    # Pass 3: links. Python: module-aware. Others: unique name match in same file, then same folder, then repo (same language).
     resolve_python_links(pyfiles, py_units_by_node, MAX_UNRESOLVED_PER_UNIT)
     _resolve_by_name(units, ts_calls)
 
-    # Section filter (scan one area of the repo); paths stay repo-relative.
-    if section:
-        in_sec = lambda p: p == section or p.startswith(section + "/")  # noqa: E731
-        files = [f for f in files if in_sec(f.source_path)]
-        units = [u for u in units if in_sec(u.source_path)]
-        exclusions = [e for e in exclusions if in_sec(e.path.rstrip("/"))]
-
-    sections = _build_sections(units, files, manifests)
     selected = [u.unit_id for u in (units[:scope_cap] if scope_cap else units)]
     snap_hasher = hashlib.sha256()
     for f in files:
@@ -283,8 +250,6 @@ def index_repository(
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         include_tests=include_tests,
         scope_cap=scope_cap,
-        section_filter=section,
-        sections=sections,
         files=files,
         units=units,
         selected_unit_ids=selected,
@@ -309,13 +274,16 @@ def _last_segment(name: str) -> str:
 
 def _resolve_by_name(units: list[CodeUnit], calls: dict[str, list[str]]) -> None:
     by_file: dict[tuple[str, str], list[CodeUnit]] = {}
-    by_section: dict[tuple[str, str, str], list[CodeUnit]] = {}
+    by_dir: dict[tuple[str, str, str], list[CodeUnit]] = {}
+    by_repo: dict[tuple[str, str], list[CodeUnit]] = {}
     for u in units:
         if u.kind == "chunk":
             continue
         simple = u.qualified_name.split("@L")[0].split(".")[-1]
+        folder = u.source_path.rsplit("/", 1)[0] if "/" in u.source_path else ""
         by_file.setdefault((u.source_path, simple), []).append(u)
-        by_section.setdefault((u.section, u.language, simple), []).append(u)
+        by_dir.setdefault((folder, u.language, simple), []).append(u)
+        by_repo.setdefault((u.language, simple), []).append(u)
     index = {u.unit_id: u for u in units}
     for uid, names in calls.items():
         unit = index[uid]
@@ -325,32 +293,23 @@ def _resolve_by_name(units: list[CodeUnit], calls: dict[str, list[str]]) -> None
             simple = _last_segment(raw)
             if not simple:
                 continue
-            cands = by_file.get((unit.source_path, simple)) or by_section.get((unit.section, unit.language, simple)) or []
-            cands = [c for c in cands if c.unit_id != uid]
-            if len(cands) == 1:
-                if cands[0].unit_id not in links:
-                    links.append(cands[0].unit_id)
+            folder = unit.source_path.rsplit("/", 1)[0] if "/" in unit.source_path else ""
+            target = None
+            for scope in (by_file.get((unit.source_path, simple)), by_dir.get((folder, unit.language, simple)),
+                          by_repo.get((unit.language, simple))):
+                cands = [c for c in (scope or []) if c.unit_id != uid]
+                if len(cands) == 1:
+                    target = cands[0]
+                    break
+                if len(cands) > 1:
+                    break  # ambiguous at the nearest scope: don't guess
+            if target is not None:
+                if target.unit_id not in links:
+                    links.append(target.unit_id)
             elif raw not in unresolved:
                 unresolved.append(raw)
         unit.static_links = links
         unit.unresolved_calls = unresolved[:MAX_UNRESOLVED_PER_UNIT]
-
-
-def _build_sections(units: list[CodeUnit], files: list[FileRecord], manifests: dict[str, list[str]]) -> list[Section]:
-    order: list[str] = []
-    for f in files:
-        if f.section not in order:
-            order.append(f.section)
-    out = []
-    for sec in order:
-        found = manifests.get(sec, [])
-        toolchains = [manifest_toolchain(m) for m in found]
-        langs = Counter(u.language for u in units if u.section == sec)
-        out.append(Section(
-            path=sec, manifests=found, toolchain=next((t for t in toolchains if t), None),
-            languages=dict(langs.most_common()), unit_count=sum(langs.values()),
-        ))
-    return out
 
 
 def read_unit_source(repo_root: Path | str, unit: CodeUnit) -> str:

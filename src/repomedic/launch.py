@@ -36,11 +36,8 @@ class Launch:
 
 def build_scan_command(
     repo: str, runs_dir: Path, run_id: str, model: str, verify: bool, max_units: int | None, fake: bool, include_tests: bool,
-    section: str | None = None,
 ) -> list[str]:
     cmd = [sys.executable, "-m", "repomedic.cli", "scan", repo, "--runs-dir", str(runs_dir), "--run-id", run_id, "--model", model]
-    if section:
-        cmd += ["--section", section]
     if verify:
         cmd.append("--verify")
     if max_units:
@@ -54,14 +51,14 @@ def build_scan_command(
 
 def launch_scan(
     repo: str, runs_dir: Path, model: str = "sonnet", verify: bool = False, max_units: int | None = None,
-    fake: bool = False, include_tests: bool = False, section: str | None = None,
+    fake: bool = False, include_tests: bool = False,
 ) -> Launch:
     runs_dir = Path(runs_dir).resolve()
     run_id = new_run_id()
     log_dir = runs_dir / "_logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{run_id}.log"
-    cmd = build_scan_command(repo, runs_dir, run_id, model, verify, max_units, fake, include_tests, section)
+    cmd = build_scan_command(repo, runs_dir, run_id, model, verify, max_units, fake, include_tests)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     with log_path.open("w", encoding="utf-8") as log:

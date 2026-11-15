@@ -1,4 +1,4 @@
-"""Language-agnostic inventory gate (DECISIONS D37-D39): any repo, folder-walk order, sections."""
+"""Language-agnostic inventory gate (DECISIONS D37, D39): any repo, folder-walk order."""
 
 from __future__ import annotations
 
@@ -89,27 +89,10 @@ def test_every_non_code_file_has_a_reason(snap):
     assert r["notes.weird"] == "unrecognized"
 
 
-def test_sections_from_manifests_and_top_level_folders(snap):
-    secs = {s.path: s for s in snap.sections}
-    assert secs["backend"].toolchain == "python" and secs["backend"].manifests == ["pyproject.toml"]
-    assert secs["frontend"].toolchain == "node"
-    assert secs["services"].toolchain == "go" and secs["native"].toolchain == "rust"
-    assert secs["frontend"].languages == {"typescript": 4, "javascript": 1}
-    assert secs[""].unit_count == 1  # setup.sh at root
-    assert {u.section for u in snap.units if u.source_path.startswith("frontend/")} == {"frontend"}
-
-
-def test_section_filter_scans_one_area(poly):
-    s = index_repository(poly, section="frontend")
-    assert {u.section for u in s.units} == {"frontend"}
-    assert s.eligible_count == 5 and s.section_filter == "frontend"
-    assert all(f.source_path.startswith("frontend/") for f in s.files)
-
-
 def test_cross_language_links_by_name(snap):
     u = {x.unit_id: x for x in snap.units}
     assert u["frontend/src/cart.ts::Cart.add"].static_links == ["frontend/src/cart.ts::Cart.total"]
-    assert u["frontend/src/cart.ts::label"].static_links == ["frontend/src/fmt.ts::fmt"]  # cross-file, same section
+    assert u["frontend/src/cart.ts::label"].static_links == ["frontend/src/fmt.ts::fmt"]  # cross-file, same folder
     assert u["legacy/util.c::scale"].static_links == ["legacy/util.c::clamp"]
     assert u["services/main.go::main"].static_links == ["services/main.go::Store.Inc"]
     assert u["backend/app/pricing.py::checkout"].static_links == ["backend/app/pricing.py::discount"]
@@ -165,7 +148,7 @@ def test_secret_detection_applies_to_every_language(tmp_path):
 # --------------------------------------------------------------------------- engine + verification across languages
 
 
-def test_scan_polyglot_section_with_fake_provider_and_context(poly, tmp_path):
+def test_scan_polyglot_with_fake_provider_and_context(poly, tmp_path):
     import re
 
     from repomedic.engine import ScanConfig, scan_repository
@@ -178,9 +161,9 @@ def test_scan_polyglot_section_with_fake_provider_and_context(poly, tmp_path):
         seen[name] = user_prompt
         return {"summary": "fine", "hypotheses": []}
 
-    store = scan_repository(ScanConfig(repo_path=poly, runs_dir=tmp_path / "runs", section="frontend"), provider=FakeProvider(responder))
+    store = scan_repository(ScanConfig(repo_path=poly, runs_dir=tmp_path / "runs"), provider=FakeProvider(responder))
     m = store.read_manifest()
-    assert (m.selected_units, m.completed_units, m.status) == (5, 5, "completed")
+    assert (m.selected_units, m.completed_units, m.status) == (18, 18, "completed")
     add = seen["Cart.add"]
     assert "language: typescript" in add and "```typescript" in add
     assert "ENCLOSING CONTAINER Cart" in add and "CALLEE frontend/src/cart.ts::Cart.total" in add
@@ -227,3 +210,18 @@ def test_minified_bundles_are_generated_not_units(tmp_path):
     s = index_repository(tmp_path)
     assert ids(s) == ["app.js::b"]
     assert {e.path: e.reason for e in s.exclusions}["static/main.4f2a.js"] == "generated"
+
+
+def test_link_scope_nearest_folder_wins_and_ambiguity_is_not_guessed(tmp_path):
+    files = {
+        "a/util.js": "function helper() { return 1 }\n",
+        "a/main.js": "function run() { return helper() }\n",
+        "b/util.js": "function helper() { return 2 }\n",
+        "c/main.js": "function go() { return helper() }\n",  # two helpers elsewhere, none nearby -> ambiguous
+    }
+    for rel, body in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(body, encoding="utf-8")
+    s = index_repository(tmp_path)
+    assert s.unit("a/main.js::run").static_links == ["a/util.js::helper"]  # same folder beats repo-wide
+    assert s.unit("c/main.js::go").static_links == [] and "helper" in s.unit("c/main.js::go").unresolved_calls
