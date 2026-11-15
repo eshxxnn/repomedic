@@ -64,8 +64,10 @@ with st.form("scan_form", border=True):
                                 help="Inspect only the first N functions/chunks, in folder order. 0 = all. Use it to keep a scan short.")
     model = c3.selectbox("Model", ["sonnet", "haiku", "opus"], help="Claude model used via your subscription")
     provider = c4.selectbox("Provider", ["Claude (subscription)", "FAKE (plumbing test)"])
-    c5, c6 = st.columns([3, 1])
-    verify = c5.checkbox("Verify findings in the Docker sandbox", help="Runs generated experiments against the target code inside a locked-down container (no network, read-only).")
+    c5, c5b, c6 = st.columns([2, 2, 1])
+    verify = c5.checkbox("Verify findings in the Docker sandbox", help="Runs an experiment for each bug inside a locked-down container (no network) on a throwaway copy of the repo.")
+    install_deps = c5b.checkbox("Install project dependencies for verification", value=True,
+                                help="Builds a cached sandbox image from the project's manifests (package.json, requirements.txt, ...). Network is used only while installing, never while experiments run.")
     submitted = c6.form_submit_button("Start Scan", type="primary", disabled=scan_active, width="stretch")
     st.caption("Selected source code is sent to Claude through your subscription. Only scan code you're authorized to share.")
 
@@ -86,7 +88,7 @@ if submitted and not scan_active:
     else:
         ss.launch = launch_scan(
             repo.strip(), RUNS_DIR, model=model, verify=verify, max_units=int(max_units) or None,
-            fake=provider.startswith("FAKE"),
+            fake=provider.startswith("FAKE"), install_deps=install_deps,
         )
         ss.run_id = ss.launch.run_id
         ss.selected_unit = None
@@ -278,6 +280,10 @@ def render_verification(vdir: Path) -> None:
 # --------------------------------------------------------------------------- run view (re-reads artifacts)
 
 
+def c_findings(view: RunView) -> int:
+    return int(view.counts.get("findings_total", 0))
+
+
 def show_run() -> None:
     store = RunStore(RUNS_DIR / ss.run_id)
     try:
@@ -297,6 +303,13 @@ def show_run() -> None:
         st.info(f"Scan in progress… (page re-reads run files every {POLL_SECONDS:.0f}s)")
     elif m.status in ("aborted", "failed", "interrupted"):
         st.error(f"Run {m.status}: {m.status_detail}")
+    vs = view.verification
+    if m.verify_enabled and vs.get("total"):
+        why = " · ".join(f"{n} {label}" for label, n in sorted(vs["blockers"].items(), key=lambda kv: -kv[1]))
+        msg = f"**Verification: {vs['executed']} of {vs['total']} findings were actually run in the sandbox.**"
+        (st.success if vs["executed"] == vs["total"] else st.warning)(msg + (f"  Not run: {why}" if why else ""))
+    elif not m.verify_enabled and c_findings(view):
+        st.info("Verification was off for this scan, so no finding has been proven or disproven. Tick \"Verify findings\" to run them.")
 
     c = view.counts
     sel = m.selected_units or 1

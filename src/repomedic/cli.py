@@ -139,6 +139,7 @@ def scan(
     runs_dir: Path = typer.Option(Path("runs"), help="Where run artifacts are written."),
     fake: bool = typer.Option(False, help="Use the FAKE provider (plumbing test only; not AI output)."),
     verify: bool = typer.Option(False, help="Attempt to reproduce each finding in the restricted Docker sandbox (runs target code in a container)."),
+    install_deps: bool = typer.Option(True, help="With --verify: install the project's dependencies into a cached sandbox image (network is used during the install only, never while experiments run)."),
     run_id: str | None = typer.Option(None, hidden=True, help="Pre-assigned run id (used by the dashboard)."),
 ) -> None:
     """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
@@ -163,7 +164,7 @@ def scan(
 
     try:
         store = scan_repository(
-            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id),
+            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id, install_deps=install_deps),
             progress_callback=on_progress,
             provider=provider,
         )

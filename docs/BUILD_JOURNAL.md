@@ -631,3 +631,51 @@ bug yet. Hiding unproven findings would throw away real bugs like the three abov
 honestly ("Not yet proven") and making them actionable gives the developer value now, while the
 verifier keeps raising the bar for the ones it *can* test.
 
+---
+
+## Verification that runs all the way (2026-11-15)
+
+### The problem
+A verified scan of `onepiece-pregrade` ran verification on all 9 findings and **executed none of
+them**: 4 hit languages without a verifier, 1 couldn't import `fastapi`, 2 were declared "not
+testable (needs a database)", and 2 were rejected for fixable mistakes (an unquoted `Unknown`, a
+sanity check that didn't call the target). The owner's requirement: anything that stops code from
+running is a RepoMedic gap. Fix the class of problem, not the instance.
+
+### The fix: five root causes, five general solutions
+1. **No verifier for the language → a universal verifier.** For anything that isn't Python, the
+   model writes a small test program *in the target's own language* plus the command to run it. The
+   program must print one line: a random per-run token followed by JSON observations. RepoMedic's
+   deterministic code still makes the verdict. Python keeps its stronger structured runner, where
+   RepoMedic (not the model) writes the reporting code.
+2. **Missing dependencies → install them, safely.** With Verify on, RepoMedic finds the project's
+   manifest (`package.json`, `pyproject.toml`, `go.mod`, ...), builds a Docker image with the
+   dependencies installed, and caches it by a hash of the manifests. **Only the manifests** go into that
+   build, not your source code, and the network is on **only during the install**. npm install scripts
+   (the riskiest part of npm) are skipped.
+3. **"Needs a database/files/network" → give the experiment a real playground.** Experiments now run
+   on a writable throwaway copy of the repo, and may fake the target's *collaborators*: stub objects,
+   `unittest.mock`, temp files, environment variables, an in-memory SQLite database. Faking the
+   *target itself* is still blocked (runtime fingerprint for Python; source hash check for others).
+4. **Unknown toolchains → an escape hatch.** The experiment may request extra packages by name
+   (apt/pip/npm/...). Names are validated by a strict pattern, so this can never smuggle in shell
+   commands.
+5. **Fixable mistakes → repair before running.** If an experiment fails RepoMedic's checks, the
+   reasons go back to the model (up to twice), and a first "not testable" is challenged once. This all
+   happens **before anything runs**, so the model still never sees results and can't "retry until the
+   test fails" (guard #7 from Milestone 3 still holds).
+
+### Honesty is preserved
+- Every verdict records `executed: true/false` and, if false, *why* (blocker category).
+- The dashboard says at the top: "Verification: X of N findings were actually run. Not run: ...".
+- Non-Python verdicts are labelled "model-written program (lighter tamper checks)". The model writes
+  the reporting code there, so a fabricated output is *possible*. Mitigations: the sanity-check probe
+  (a hardcoded fake fails it; there's a test for exactly that), the blind docs check, the rule that the
+  program must reference the real target, and the host-side check that the target's source is unchanged.
+
+### Interview angle
+*"I treated 'the verifier couldn't run it' as a bug in my system, categorized every blocker, and fixed
+each category generally: a universal verifier, cached dependency images with network only at build
+time, a writable sandbox with collaborator fakes, and a pre-execution repair loop that never leaks
+results back to the model. Every verdict says whether code actually ran."*
+

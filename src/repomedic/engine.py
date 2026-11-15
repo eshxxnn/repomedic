@@ -43,6 +43,7 @@ class ScanConfig:
     include_tests: bool = False
     model: str = "sonnet"
     verify: bool = False  # only ever set from an explicit CLI flag / UI checkbox
+    install_deps: bool = True  # with verify: build a cached image with the project's dependencies (network during install only)
     context_budget_chars: int = DEFAULT_BUDGET_CHARS
     run_id: str | None = None  # lets the dashboard know the run folder before the scan process starts
 
@@ -154,7 +155,7 @@ def scan_repository(
                                            derive_counts(snapshot.selected_unit_ids, latest, findings), f.finding_id))
                         vdir = store.verification_dir(f.finding_id)
                         try:
-                            outcome = verify_finding(f, unit, source, ctx.text, repo_root, vdir, provider, sandbox_ready)
+                            outcome = verify_finding(f, unit, source, ctx.text, repo_root, vdir, provider, sandbox_ready, config.install_deps)
                         except ProviderUnavailable:
                             raise
                         except Exception as e:  # a verifier bug must not erase a completed inspection
@@ -219,8 +220,6 @@ def _sandbox_ready() -> tuple[bool, str]:
     ok, info = sandbox.docker_available()
     if not ok:
         return False, f"Docker unavailable ({info})"
-    if not sandbox.image_present():
-        return False, f"sandbox image {sandbox.IMAGE} missing; run `repomedic doctor --docker-probe`"
     return True, info
 
 

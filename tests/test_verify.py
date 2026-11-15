@@ -131,8 +131,8 @@ def test_honest_spec_passes_lint():
         ({"setup": "def is_passing(s):\n    return False"}, "redefines target-module name"),
         ({"setup": "from demo_math.grades import report_grade as is_passing"}, "import rebinds"),
         ({"setup": "import demo_math.grades as g\ng.is_passing = None"}, None),  # alias attr patch -> see next test
-        ({"setup": "from unittest import mock"}, "forbidden import from 'unittest'"),
-        ({"setup": "import os"}, "forbidden import 'os'"),
+        ({"setup": "from subprocess import run"}, "forbidden import from 'subprocess'"),
+        ({"setup": "import sys"}, "forbidden import 'sys'"),
         ({"setup": "exec('x=1')"}, "forbidden name 'exec'"),
         ({"setup": "x = (1).__class__.__bases__"}, "dunder attribute"),
         ({"setup": "global is_passing"}, "global/nonlocal"),
@@ -213,9 +213,16 @@ def test_not_testable_is_inconclusive(tmp_path):
 
 
 def test_lint_failure_is_error_and_nothing_executes(tmp_path):
-    out, _ = run_verify(tmp_path, spec(setup="is_passing = lambda s: False"))
-    assert out.verdict == "error" and "anti-tamper" in out.reason
+    out, prov = run_verify(tmp_path, spec(setup="is_passing = lambda s: False"))
+    assert out.verdict == "error" and "rejected before running (after repair)" in out.reason
+    assert prov.calls == 3  # first attempt + 2 repair rounds, all before anything runs
     assert not (tmp_path / "ev" / "execution.json").exists()
+    v = json.loads((tmp_path / "ev" / "verdict.json").read_text())
+    assert v["executed"] is False and v["blocker"] == "rejected_before_run"
+
+
+def test_faking_collaborators_is_allowed_by_lint():
+    assert lint(setup="from unittest import mock\nimport os, tempfile\nos.environ['X'] = '1'") == []
 
 
 @needs_docker

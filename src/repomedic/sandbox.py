@@ -79,11 +79,11 @@ def build_image() -> tuple[bool, str]:
     return proc.returncode == 0, (proc.stdout + proc.stderr)[-2000:]
 
 
-def restricted_run_args(name: str, memory: str = "512m", cpus: str = "1", pids: int = 128) -> list[str]:
+def restricted_run_args(name: str, memory: str = "512m", cpus: str = "1", pids: int = 128, tmpfs_mb: int = 64) -> list[str]:
     return [
         "run", "--rm", "--name", name,
         "--network", "none",
-        "--read-only", "--tmpfs", "/tmp:rw,size=64m",
+        "--read-only", "--tmpfs", f"/tmp:rw,exec,size={tmpfs_mb}m",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--user", "10001:10001",
@@ -95,27 +95,38 @@ def restricted_run_args(name: str, memory: str = "512m", cpus: str = "1", pids: 
 
 
 def run_restricted(
-    mounts: dict[Path, str], argv: list[str], timeout_s: int = 60, workdir: str = "/work"
+    mounts: dict[Path, str], argv: list[str], timeout_s: int = 60, workdir: str = "/work", *,
+    image: str = IMAGE, writable: dict[Path, str] | None = None, env: dict[str, str] | None = None,
+    tmpfs_mb: int = 64, memory: str = "512m", cpus: str = "1", pids: int = 128,
 ) -> SandboxResult:
-    """Run argv inside a fresh restricted container. mounts: host_path -> container_path (all read-only)."""
+    """Run argv inside a fresh restricted container (network off, read-only root, non-root, no caps).
+
+    mounts: host_path -> container_path, read-only. writable: host_path -> container_path, read-write
+    (only ever a disposable copy, never the real repository).
+    """
     ok, why = docker_available()
     if not ok:
         raise SandboxUnavailable(f"Docker unavailable: {why}")
-    if not image_present():
+    if image == IMAGE and not image_present():
         raise SandboxUnavailable(f"Sandbox image {IMAGE} not built. Run `repomedic doctor --docker-probe`.")
     name = f"repomedic-{uuid.uuid4().hex[:12]}"
-    cmd = [docker_binary(), *restricted_run_args(name)]
+    cmd = [docker_binary(), *restricted_run_args(name, memory=memory, cpus=cpus, pids=pids, tmpfs_mb=tmpfs_mb)]
+    for key, value in (env or {}).items():
+        cmd += ["--env", f"{key}={value}"]
     for host, target in mounts.items():
         cmd += ["--mount", f"type=bind,src={Path(host).resolve()},dst={target},readonly"]
-    cmd += ["--workdir", workdir, IMAGE, *argv]
+    for host, target in (writable or {}).items():
+        cmd += ["--mount", f"type=bind,src={Path(host).resolve()},dst={target}"]
+    cmd += ["--workdir", workdir, image, *argv]
+    limits = {"timeout_s": timeout_s, "memory": memory, "cpus": cpus, "pids": pids, "tmpfs_mb": tmpfs_mb, "image": image}
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s)
-        return SandboxResult(cmd, proc.returncode, proc.stdout, proc.stderr, False, {"timeout_s": timeout_s})
+        return SandboxResult(cmd, proc.returncode, proc.stdout, proc.stderr, False, limits)
     except subprocess.TimeoutExpired as e:
         subprocess.run([docker_binary(), "kill", name], capture_output=True)
         out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-        return SandboxResult(cmd, None, out, err, True, {"timeout_s": timeout_s})
+        return SandboxResult(cmd, None, out, err, True, limits)
 
 
 PROBE_SCRIPT = r"""

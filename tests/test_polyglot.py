@@ -187,20 +187,6 @@ def test_chunk_context_and_validation(poly, tmp_path):
     assert len(f) == 1 and r == []
 
 
-def test_verification_unsupported_language_is_inconclusive_without_model_call(poly, tmp_path):
-    from repomedic.models import Finding
-    from repomedic.provider import FakeProvider
-    from repomedic.verify import verify_finding
-
-    s = index_repository(poly)
-    u = s.unit("services/main.go::Store.Inc")
-    f = Finding(finding_id="f-go", unit_id=u.unit_id, unit_sha256=u.sha256, snapshot_hash=s.snapshot_hash,
-                file_path=u.source_path, line_number=6, code_snippet="s.n++", category="logic_error", description="d",
-                trigger="t", expected_behavior="e", predicted_actual_behavior="a", oracle_basis="o",
-                oracle_source="docstring", confidence="low")
-    prov = FakeProvider(lambda *a: (_ for _ in ()).throw(AssertionError("no model call expected")))
-    out = verify_finding(f, u, read_unit_source(poly, u), "ctx", poly, tmp_path / "ev", prov, (True, "ok"))
-    assert out.verdict == "inconclusive" and "not yet supported for go code" in out.reason and prov.calls == 0
 
 
 def test_minified_bundles_are_generated_not_units(tmp_path):

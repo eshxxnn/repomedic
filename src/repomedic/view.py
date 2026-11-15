@@ -47,6 +47,7 @@ class RunView:
     units: list[UnitView]  # selected units only, snapshot order
     counts: dict
     status_counts: dict[str, int]
+    verification: dict = field(default_factory=dict)  # {"total", "executed", "blockers": {label: n}}
 
     @property
     def by_file(self) -> dict[str, list[UnitView]]:
@@ -96,4 +97,28 @@ def build_run_view(store: RunStore) -> RunView:
     for v in views:
         status_counts[v.status] += 1
     counts = derive_counts(snapshot.selected_unit_ids, latest, all_findings)
-    return RunView(manifest=manifest, snapshot=snapshot, units=views, counts=counts, status_counts=status_counts)
+    return RunView(manifest=manifest, snapshot=snapshot, units=views, counts=counts, status_counts=status_counts,
+                   verification=verification_summary(store, all_findings) if manifest.verify_enabled else {})
+
+
+def verification_summary(store: RunStore, findings: list[Finding]) -> dict:
+    """How many findings were actually executed in the sandbox, and why the rest weren't."""
+    import json
+
+    total = executed = 0
+    blockers: dict[str, int] = {}
+    for f in findings:
+        if not f.verification_dir:
+            continue
+        total += 1
+        try:
+            v = json.loads((store.dir / f.verification_dir / "verdict.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            blockers["no verdict recorded"] = blockers.get("no verdict recorded", 0) + 1
+            continue
+        if v.get("executed"):
+            executed += 1
+        label = v.get("blocker_label") or (None if v.get("executed") else (v.get("reason") or "not executed")[:80])
+        if label:
+            blockers[label] = blockers.get(label, 0) + 1
+    return {"total": total, "executed": executed, "blockers": blockers}
