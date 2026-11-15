@@ -57,7 +57,7 @@ from pydantic import BaseModel, ValidationError
 from . import sandbox
 from .artifacts import atomic_write_text, utcnow
 from .models import CodeUnit, Finding
-from .provider import Provider, ProviderCallError
+from .provider import Provider, ProviderCallError, ProviderLimitReached
 
 PROMPT_VERSION = "verify-v2"
 RUNNER_PATH = Path(__file__).with_name("sandbox_runner.py")
@@ -567,7 +567,10 @@ def blind_oracle_check(spec, unit_source: str, provider: Provider, *, header: st
     )
     rec: dict = {"prompt": prompt, "claimed_expected": spec.bug.expected.model_dump()}
     try:
-        res = provider.call_structured(BLIND_SYSTEM_PROMPT, prompt, blind_schema())
+        try:
+            res = provider.call_structured(BLIND_SYSTEM_PROMPT, prompt, blind_schema())
+        except ProviderLimitReached:
+            raise
         rec["response"] = res.output
         rec["model_info"] = res.model_info
         determined = bool(res.output.get("determined"))
@@ -650,6 +653,8 @@ def _generate(provider: Provider, system: str, user: str, schema: dict, validate
     for attempt in range(MAX_REPAIRS + 1):
         try:
             res = provider.call_structured(system, prompt, schema)
+        except ProviderLimitReached:
+            raise  # usage limit: stop the whole run (resumable) instead of recording a failed verification
         except ProviderCallError as e:
             attempts.append({"attempt": attempt + 1, "error": str(e)[:500]})
             spec, problems = None, [f"model call failed: {e}"]

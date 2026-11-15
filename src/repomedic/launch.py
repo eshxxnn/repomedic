@@ -54,9 +54,19 @@ def build_scan_command(
 
 def launch_scan(
     repo: str, runs_dir: Path, model: str = "sonnet", verify: bool = False, max_units: int | None = None,
-    fake: bool = False, include_tests: bool = False, install_deps: bool = True,
+    fake: bool = False, include_tests: bool = False, install_deps: bool = True, resume_run_id: str | None = None,
 ) -> Launch:
     runs_dir = Path(runs_dir).resolve()
+    if resume_run_id:
+        log_dir = runs_dir / "_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"{resume_run_id}.resume.log"
+        cmd = [sys.executable, "-m", "repomedic.cli", "scan", "--resume", resume_run_id, "--runs-dir", str(runs_dir)]
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        with log_path.open("w", encoding="utf-8") as log:
+            proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags,
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        return Launch(run_id=resume_run_id, process=proc, log_path=log_path)
     run_id = new_run_id()
     log_dir = runs_dir / "_logs"
     log_dir.mkdir(parents=True, exist_ok=True)

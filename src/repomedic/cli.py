@@ -132,9 +132,10 @@ def index_cmd(
 
 @app.command()
 def scan(
-    repo: str = typer.Argument(..., help="Local repository path, or a repository URL (https://github.com/owner/repo)."),
+    repo: str | None = typer.Argument(None, help="Local repository path, or a repository URL (https://github.com/owner/repo). Optional with --resume."),
     max_units: int | None = typer.Option(None, "--max-units", min=1, help="Scope cap: inspect only the first N eligible functions."),
     include_tests: bool = typer.Option(False, help="Also scan test code."),
+    resume: str | None = typer.Option(None, "--resume", help="Continue an aborted/interrupted run (e.g. after a usage limit) by its run id."),
     model: str = typer.Option("sonnet", help="Claude model alias for inspection calls."),
     runs_dir: Path = typer.Option(Path("runs"), help="Where run artifacts are written."),
     fake: bool = typer.Option(False, help="Use the FAKE provider (plumbing test only; not AI output)."),
@@ -143,8 +144,12 @@ def scan(
     run_id: str | None = typer.Option(None, hidden=True, help="Pre-assigned run id (used by the dashboard)."),
 ) -> None:
     """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
-    from .engine import ScanConfig, scan_repository
+    from .engine import ResumeError, ScanConfig, scan_repository
     from .provider import FakeProvider
+
+    if not repo and not resume:
+        typer.echo("error: give a repository path/URL, or --resume <run_id>", err=True)
+        raise typer.Exit(2)
 
     provider = FakeProvider(responder=fake_responder) if fake else None
     if fake:
@@ -164,11 +169,11 @@ def scan(
 
     try:
         store = scan_repository(
-            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id, install_deps=install_deps),
+            ScanConfig(repo_path=repo or "", resume_run_id=resume, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id, install_deps=install_deps),
             progress_callback=on_progress,
             provider=provider,
         )
-    except (ProviderUnavailable, IndexError_, RemoteError) as e:
+    except (ProviderUnavailable, IndexError_, RemoteError, ResumeError) as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2)
 

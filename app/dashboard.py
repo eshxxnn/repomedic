@@ -303,6 +303,11 @@ def show_run() -> None:
         st.info(f"Scan in progress… (page re-reads run files every {POLL_SECONDS:.0f}s)")
     elif m.status in ("aborted", "failed", "interrupted"):
         st.error(f"Run {m.status}: {m.status_detail}")
+        busy = ss.launch is not None and ss.launch.running()
+        if st.button("Resume this run", key=f"resume-{m.run_id}", disabled=busy,
+                     help="Continues where it stopped: only unfinished functions and cut-off verifications are redone."):
+            ss.launch = launch_scan("", RUNS_DIR, resume_run_id=m.run_id)
+            st.rerun()
     vs = view.verification
     if m.verify_enabled and vs.get("total"):
         why = " · ".join(f"{n} {label}" for label, n in sorted(vs["blockers"].items(), key=lambda kv: -kv[1]))

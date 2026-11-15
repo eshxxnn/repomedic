@@ -679,3 +679,20 @@ each category generally: a universal verifier, cached dependency images with net
 time, a writable sandbox with collaborator fakes, and a pre-execution repair loop that never leaks
 results back to the model. Every verdict says whether code actually ran."*
 
+### Result after the run-all-the-way changes (real repo)
+Verified scan of `onepiece-pregrade`: **9 of 9 findings were actually executed** (previously 0 of 9),
+and **3 are now proven** by running the code:
+- `main.py:195`: asking for a report before QA raised `ValidationError … input_value=None`, exactly
+  as predicted; the independent docs check agreed.
+- `app.js:17`: a non-JSON error response produced `SyntaxError` instead of a proper error.
+- `dev-up.ps1`: with a fake failing `docker`, the script still reported success.
+The other 6 ran but stayed inconclusive for specific reasons: two import/setup problems (fixed
+afterwards, D58), two where the only evidence for "correct" behavior was the function's name (weak
+oracle, by design not promotable), and two where the independent docs check disagreed.
+
+### Usage limits: pause and resume
+A rerun hit the subscription's 5-hour limit partway through. RepoMedic now treats that as a pause:
+it stops immediately with the reset time, and `repomedic scan --resume <run_id>` (or the dashboard's
+Resume button) finishes the same run later. Only the unfinished work is redone, and resuming is refused
+if the code changed in the meantime, since old and new evidence would describe different code.
+

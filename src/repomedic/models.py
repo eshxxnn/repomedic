@@ -210,5 +210,7 @@ class RunManifest(BaseModel):
     status: RunStatus = "running"
     status_detail: str | None = None
     verify_enabled: bool = False
+    install_deps: bool = True
+    resumes: int = 0  # how many times this run was resumed (e.g. after a usage limit)
     started_at: str
     finished_at: str | None = None

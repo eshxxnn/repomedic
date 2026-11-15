@@ -29,7 +29,7 @@ from .context import DEFAULT_BUDGET_CHARS, build_bounded_context
 from .index import index_repository, read_unit_source
 from .models import Finding, InspectionRecord, RunManifest
 from .remote import fetch_repo, looks_remote
-from .provider import ClaudeCodeProvider, Provider, ProviderCallError, ProviderUnavailable
+from .provider import ClaudeCodeProvider, Provider, ProviderCallError, ProviderLimitReached, ProviderUnavailable
 from .scanner import PROMPT_VERSION, SYSTEM_PROMPT, build_user_prompt, output_schema, parse_model_output, validate_hypotheses
 
 MAX_CONSECUTIVE_ERRORS = 3  # e.g. usage limit reached / auth expired: stop instead of burning through units
@@ -46,6 +46,7 @@ class ScanConfig:
     install_deps: bool = True  # with verify: build a cached image with the project's dependencies (network during install only)
     context_budget_chars: int = DEFAULT_BUDGET_CHARS
     run_id: str | None = None  # lets the dashboard know the run folder before the scan process starts
+    resume_run_id: str | None = None  # continue an aborted/interrupted run instead of starting a new one
 
 
 @dataclass
@@ -67,51 +68,75 @@ def scan_repository(
     config: ScanConfig, progress_callback: ProgressCallback | None = None, provider: Provider | None = None
 ) -> RunStore:
     emit = progress_callback or (lambda e: None)
-    provider = provider or ClaudeCodeProvider(model=config.model)
+    store_existing = RunStore(Path(config.runs_dir) / config.resume_run_id) if config.resume_run_id else None
+    if store_existing is not None and not store_existing.manifest_path.is_file():
+        raise ResumeError(f"no run '{config.resume_run_id}' in {config.runs_dir}")
+    old = store_existing.read_manifest() if store_existing else None
+    model = old.model if old and old.provider_kind == "real" else config.model
+    provider = provider or ClaudeCodeProvider(model=model)
     provider.preflight()  # raises ProviderUnavailable: never falls back to a paid path
 
-    sandbox_ready = (False, "verification not requested")
-    if config.verify:
-        sandbox_ready = _sandbox_ready()
+    verify = old.verify_enabled if old else config.verify
+    sandbox_ready = _sandbox_ready() if verify else (False, "verification not requested")
 
-    source: dict = {"kind": "local"}
-    if looks_remote(str(config.repo_path)):
-        emit(ProgressEvent("", Path(config.runs_dir), 0, 0, "", "fetching", {}, str(config.repo_path)))
-        fetched = fetch_repo(str(config.repo_path), Path(config.runs_dir) / "_repos")
-        repo_root = fetched.path
-        source = {"kind": "git", "url": fetched.spec.display, "commit": fetched.commit, "ref": fetched.spec.ref,
-                  "reused_cache": fetched.reused_cache}
+    if old is None:
+        # ------------------------------------------------------------ new run
+        source: dict = {"kind": "local"}
+        if looks_remote(str(config.repo_path)):
+            emit(ProgressEvent("", Path(config.runs_dir), 0, 0, "", "fetching", {}, str(config.repo_path)))
+            fetched = fetch_repo(str(config.repo_path), Path(config.runs_dir) / "_repos")
+            repo_root = fetched.path
+            source = {"kind": "git", "url": fetched.spec.display, "commit": fetched.commit, "ref": fetched.spec.ref,
+                      "reused_cache": fetched.reused_cache}
+        else:
+            repo_root = Path(config.repo_path).resolve()
+        snapshot = index_repository(repo_root, scope_cap=config.max_units, include_tests=config.include_tests)
+        store = RunStore.create(config.runs_dir, config.run_id)
+        store.write_snapshot(snapshot)
+        manifest = RunManifest(
+            run_id=store.run_id,
+            repo_root=(f"{source['url']}@{source['commit'][:12]}" if source["kind"] == "git" else snapshot.repo_root_display),
+            source=source,
+            snapshot_hash=snapshot.snapshot_hash,
+            provider=provider.name,
+            provider_kind=provider.kind,
+            model=getattr(provider, "model", provider.name),
+            eligible_units=snapshot.eligible_count,
+            selected_units=snapshot.selected_count,
+            exclusion_counts=dict(sorted(Counter(e.reason for e in snapshot.exclusions).items())),
+            verify_enabled=verify,
+            install_deps=config.install_deps,
+            started_at=utcnow(),
+        )
+        store.write_manifest(manifest)
+        store.write_findings([])
+        findings: list[Finding] = []
+        latest: dict[str, InspectionRecord] = {}
     else:
-        repo_root = Path(config.repo_path).resolve()
-    snapshot = index_repository(repo_root, scope_cap=config.max_units, include_tests=config.include_tests)
-    store = RunStore.create(config.runs_dir, config.run_id)
-    store.write_snapshot(snapshot)
+        # ------------------------------------------------------------ resume an existing run
+        store, manifest = store_existing, old
+        snapshot = store.read_snapshot()
+        repo_root = _resume_repo_root(manifest, Path(config.runs_dir), config.repo_path)
+        current = index_repository(repo_root, scope_cap=snapshot.scope_cap, include_tests=snapshot.include_tests)
+        if current.snapshot_hash != snapshot.snapshot_hash:
+            raise ResumeError("the repository changed since this run started, so its evidence would no longer match; "
+                              "start a new scan instead")
+        findings = store.read_findings()
+        latest = store.latest_inspections()
+        manifest.status, manifest.status_detail, manifest.finished_at = "running", None, None
+        manifest.resumes += 1
+        store.write_manifest(manifest)
+        config.install_deps = manifest.install_deps
 
-    manifest = RunManifest(
-        run_id=store.run_id,
-        repo_root=(f"{source['url']}@{source['commit'][:12]}" if source["kind"] == "git" else snapshot.repo_root_display),
-        source=source,
-        snapshot_hash=snapshot.snapshot_hash,
-        provider=provider.name,
-        provider_kind=provider.kind,
-        model=getattr(provider, "model", provider.name),
-        eligible_units=snapshot.eligible_count,
-        selected_units=snapshot.selected_count,
-        exclusion_counts=dict(sorted(Counter(e.reason for e in snapshot.exclusions).items())),
-        verify_enabled=config.verify,
-        started_at=utcnow(),
-    )
-    store.write_manifest(manifest)
-    store.write_findings([])
-
-    findings: list[Finding] = []
-    latest: dict[str, InspectionRecord] = {}
     schema = output_schema()
     consecutive_errors = 0
     total = snapshot.selected_count
 
+    def counts() -> dict:
+        return derive_counts(snapshot.selected_unit_ids, latest, findings)
+
     def refresh_manifest() -> None:
-        for k, v in derive_counts(snapshot.selected_unit_ids, latest, findings).items():
+        for k, v in counts().items():
             setattr(manifest, k, v)
         store.write_manifest(manifest)
 
@@ -119,8 +144,37 @@ def scan_repository(
         latest[rec.unit_id] = rec
         store.append_inspection(rec)
 
+    def verify_one(i: int, f: Finding, unit, source: str, ctx_text: str) -> None:
+        emit(ProgressEvent(store.run_id, store.dir, i, total, unit.unit_id, "verifying", counts(), f.finding_id))
+        vdir = store.verification_dir(f.finding_id)
+        try:
+            outcome = verify_finding(f, unit, source, ctx_text, repo_root, vdir, provider, sandbox_ready, config.install_deps)
+        except (ProviderUnavailable, ProviderLimitReached):
+            raise
+        except Exception as e:  # a verifier bug must not erase a completed inspection
+            outcome = VerificationOutcome("error", f"internal verifier error: {type(e).__name__}: {e}", vdir)
+        f.status = outcome.verdict
+        f.verification_dir = vdir.relative_to(store.dir).as_posix()
+        f.validation_notes = [n for n in f.validation_notes if not n.startswith("verification:")]
+        f.validation_notes.append(f"verification: {outcome.verdict}: {outcome.reason}")
+        manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(outcome.model_info.get("notional_cost_usd") or 0), 6)
+        store.write_findings(findings)
+
     try:
-        for i, unit_id in enumerate(snapshot.selected_unit_ids, start=1):
+        # Resumed runs first finish verifications that were cut off (e.g. by a usage limit).
+        if verify and old is not None:
+            for f in [f for f in findings if _needs_verification(store, f)]:
+                rec = latest.get(f.unit_id)
+                if rec is None or rec.inspection_status != "completed" or not rec.context_ids:
+                    continue
+                unit = snapshot.unit(f.unit_id)
+                ctx_path = store.context_path(rec.context_ids[0])
+                ctx_text = ctx_path.read_text(encoding="utf-8") if ctx_path.exists() else ""
+                verify_one(snapshot.selected_unit_ids.index(f.unit_id) + 1, f, unit, read_unit_source(repo_root, unit), ctx_text)
+
+        todo = [uid for uid in snapshot.selected_unit_ids if latest.get(uid) is None or latest[uid].inspection_status != "completed"]
+        for unit_id in todo:
+            i = snapshot.selected_unit_ids.index(unit_id) + 1
             unit = snapshot.unit(unit_id)
             started = utcnow()
             record(InspectionRecord(
@@ -128,17 +182,20 @@ def scan_repository(
                 inspection_status="in_progress", started_at=started,
             ))
             refresh_manifest()
-            emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, "in_progress", derive_counts(snapshot.selected_unit_ids, latest, findings)))
+            emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, "in_progress", counts()))
 
             rec = InspectionRecord(
                 unit_id=unit_id, unit_sha256=unit.sha256, snapshot_hash=snapshot.snapshot_hash,
                 inspection_status="error", started_at=started,
             )
+            new_findings: list[Finding] = []
+            source = ctx_text = ""
             try:
                 source = read_unit_source(repo_root, unit)
                 if hashlib.sha256(source.encode("utf-8")).hexdigest() != unit.sha256:
                     raise _InspectionFailure("source changed since indexing; evidence would not match snapshot")
                 ctx = build_bounded_context(snapshot, repo_root, unit, budget_chars=config.context_budget_chars)
+                ctx_text = ctx.text
                 store.write_context(ctx.context_id, ctx.text)
                 rec.context_ids = [ctx.context_id]
                 result = provider.call_structured(SYSTEM_PROMPT, build_user_prompt(ctx.text), schema)
@@ -149,28 +206,12 @@ def scan_repository(
                 findings.extend(new_findings)
                 store.write_findings(findings)
                 manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(result.model_info.get("notional_cost_usd") or 0), 6)
-                if config.verify:
-                    for f in new_findings:
-                        emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, "verifying",
-                                           derive_counts(snapshot.selected_unit_ids, latest, findings), f.finding_id))
-                        vdir = store.verification_dir(f.finding_id)
-                        try:
-                            outcome = verify_finding(f, unit, source, ctx.text, repo_root, vdir, provider, sandbox_ready, config.install_deps)
-                        except ProviderUnavailable:
-                            raise
-                        except Exception as e:  # a verifier bug must not erase a completed inspection
-                            outcome = VerificationOutcome("error", f"internal verifier error: {type(e).__name__}: {e}", vdir)
-                        f.status = outcome.verdict
-                        f.verification_dir = vdir.relative_to(store.dir).as_posix()
-                        f.validation_notes.append(f"verification: {outcome.verdict}: {outcome.reason}")
-                        manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(outcome.model_info.get("notional_cost_usd") or 0), 6)
-                        store.write_findings(findings)
                 rec.inspection_status = "completed"
                 rec.summary = parsed.summary
                 rec.hypothesis_ids = [f.finding_id for f in new_findings]
                 rec.rejected = rejected
                 consecutive_errors = 0
-            except ProviderUnavailable:
+            except (ProviderUnavailable, ProviderLimitReached):
                 raise
             except ProviderCallError as e:
                 rec.error_reason = f"provider: {e}"
@@ -183,17 +224,26 @@ def scan_repository(
             except Exception as e:  # never let one unit kill the run silently
                 rec.error_reason = f"internal error: {type(e).__name__}: {e}"
             rec.finished_at = utcnow()
-            record(rec)
+            record(rec)  # the inspection is final BEFORE verification, so a later stop never re-inspects it
             refresh_manifest()
-            emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, rec.inspection_status,
-                               derive_counts(snapshot.selected_unit_ids, latest, findings), rec.error_reason or ""))
+            emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, rec.inspection_status, counts(), rec.error_reason or ""))
+
+            if verify and rec.inspection_status == "completed":
+                for f in new_findings:
+                    verify_one(i, f, unit, source, ctx_text)
+                refresh_manifest()
 
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 manifest.status = "aborted"
-                manifest.status_detail = f"stopped after {consecutive_errors} consecutive model errors; last: {rec.error_reason}"
+                manifest.status_detail = (f"stopped after {consecutive_errors} consecutive model errors; last: {rec.error_reason}. "
+                                          f"Resume later with: repomedic scan --resume {store.run_id}")
                 break
         else:
             manifest.status = "completed"
+    except ProviderLimitReached as e:
+        manifest.status = "aborted"
+        manifest.status_detail = f"Claude usage limit reached ({e}). Nothing was lost: resume later with `repomedic scan --resume {store.run_id}`."
+        _close_dangling(snapshot, latest, record, "stopped: Claude usage limit reached")
     except ProviderUnavailable as e:
         manifest.status = "failed"
         manifest.status_detail = str(e)
@@ -207,9 +257,39 @@ def scan_repository(
     finally:
         manifest.finished_at = utcnow()
         refresh_manifest()
-        emit(ProgressEvent(store.run_id, store.dir, total, total, "", "finished",
-                           derive_counts(snapshot.selected_unit_ids, latest, findings), manifest.status))
+        emit(ProgressEvent(store.run_id, store.dir, total, total, "", "finished", counts(), manifest.status))
     return store
+
+
+class ResumeError(ValueError):
+    pass
+
+
+def _resume_repo_root(manifest: RunManifest, runs_dir: Path, repo_path) -> Path:
+    if manifest.source.get("kind") == "git":
+        parts = manifest.source["url"].split("/")
+        cached = runs_dir / "_repos" / f"{parts[-2]}__{parts[-1]}@{manifest.source['commit'][:12]}"
+        if not cached.is_dir():
+            raise ResumeError(f"the cloned repository for this run is no longer cached at {cached}; start a new scan")
+        return cached
+    if repo_path:
+        return Path(repo_path).resolve()
+    shown = manifest.repo_root
+    return (Path.home() / shown[2:]) if shown.startswith("~/") else Path(shown)
+
+
+def _needs_verification(store: RunStore, f: Finding) -> bool:
+    """Never verified, or verification was cut off by a provider/usage-limit problem."""
+    if not f.verification_dir:
+        return True
+    try:
+        import json as _json
+
+        v = _json.loads((store.dir / f.verification_dir / "verdict.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    reason = (v.get("reason") or "").lower()
+    return v.get("blocker") == "generation_failed" or "blind oracle check failed" in reason or "usage limit" in reason
 
 
 class _InspectionFailure(RuntimeError):
@@ -223,8 +303,8 @@ def _sandbox_ready() -> tuple[bool, str]:
     return True, info
 
 
-def _close_dangling(snapshot, latest: dict[str, InspectionRecord], record) -> None:
+def _close_dangling(snapshot, latest: dict[str, InspectionRecord], record, reason: str = "scan interrupted") -> None:
     """A unit left 'in_progress' by an interruption is recorded as an error, never as inspected."""
     for uid, rec in list(latest.items()):
         if rec.inspection_status == "in_progress":
-            record(rec.model_copy(update={"inspection_status": "error", "finished_at": utcnow(), "error_reason": "scan interrupted"}))
+            record(rec.model_copy(update={"inspection_status": "error", "finished_at": utcnow(), "error_reason": reason}))

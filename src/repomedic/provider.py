@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -51,6 +52,10 @@ class ProviderUnavailable(RuntimeError):
 
 class ProviderCallError(RuntimeError):
     """A single model call failed (timeout, CLI error, malformed output)."""
+
+
+class ProviderLimitReached(ProviderCallError):
+    """The subscription's usage limit was hit (HTTP 429). Stop at once; the run can be resumed later."""
 
 
 @dataclass
@@ -170,6 +175,11 @@ class ClaudeCodeProvider:
         except json.JSONDecodeError as e:
             tail = (proc.stderr or proc.stdout or "")[-500:]
             raise ProviderCallError(f"CLI exit {proc.returncode}, non-JSON output: {tail}") from e
+        result_text = str(envelope.get("result") or "")
+        if envelope.get("api_error_status") == 429 or (
+            envelope.get("is_error") and re.search(r"usage limit|hit your .*limit|rate limit", result_text, re.I)
+        ):
+            raise ProviderLimitReached(result_text[:200] or "usage limit reached (HTTP 429)")
         if envelope.get("is_error") or envelope.get("subtype") != "success":
             raise ProviderCallError(
                 f"model call failed: subtype={envelope.get('subtype')} api_error={envelope.get('api_error_status')} "
