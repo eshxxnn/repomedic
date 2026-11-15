@@ -360,3 +360,88 @@ it failed: the predicted wrong value, a different wrong value, a crash, or an im
 lead to different verdicts. So the harness records structured observations, and we still save a
 pytest-equivalent `test_repro.py` for humans. It's generated from a template by RepoMedic, not
 written by the model.
+
+---
+
+## Milestone 4: Dashboard and coverage heat map (2026-11-14)
+
+### What we built
+- `repomedic/view.py`: turns run files into one status per function (the heat map's "view model").
+  Pure Python, no UI code, so the rules are unit-tested.
+- `app/heatmap.py`: the Plotly map. One square per function, one row per file, status letter in each
+  square, hover with file/lines/status.
+- `app/dashboard.py`: the Streamlit page. Repo path, model, provider, Verify checkbox, **Start Scan**;
+  run picker; metrics; map; function detail with findings and all verification evidence (experiment,
+  observations, blind-judge prompt and answer, exact docker command and output, pytest equivalent).
+- `repomedic/launch.py` and `repomedic dashboard` command.
+
+Run it: `uv run repomedic dashboard` → http://localhost:8501
+
+Observed: 98 tests pass, including Streamlit's own `AppTest` driving the real page: loading and
+re-running the page creates **zero** runs; clicking Start Scan creates **exactly one**; the metrics equal
+the artifact counts; the fake-provider banner appears; selecting a function shows its detail.
+
+### Why the heat map is a "view over evidence", not a picture
+The map never stores its own state. Each time it draws, it re-derives every cell from the run files:
+- **R** if any finding is reproduced → **S** if any hypothesis is still open → **X** if the inspection
+  failed → **I** if inspected with nothing found → **P** if in progress → **U** if never attempted.
+- A finding only counts if its **hash matches the code version that was scanned**. Evidence from other
+  code is ignored and flagged "stale".
+- `not_reproduced` (we tested it and the code behaved correctly) doesn't keep a cell amber, but the
+  finding is still listed in the detail panel. Nothing is hidden.
+- "I" is labelled *"no finding; NOT a safety claim"* everywhere. A completed scan with zero findings
+  shows 100% *inspection coverage*, and the progress bar literally says "not a correctness score".
+
+> Interview angle: *"The dashboard is a read-only projection of an append-only evidence log. It can't
+> show anything the scanner didn't record, and the derivation rules are unit-tested."*
+
+### Why Start Scan launches a separate process (a non-obvious engineering decision)
+Streamlit reruns your whole script on every click. If a script is already running, it **interrupts**
+it by raising an exception. A scan running inside the page would die the moment you clicked a heat-map
+cell. So the button starts a separate process running the *same* `scan_repository()` engine via the
+CLI, and the page just re-reads the run files every 2 seconds while a run is in progress.
+
+Benefits: the scan survives page refreshes, the UI stays a pure reader of evidence, and a scan started
+from the terminal shows up live in the dashboard too. It's not a background service: one process per
+click, and it exits when the scan ends.
+
+We also hardened the engine: *any* interruption (Ctrl-C, process killed, crash) now marks the run
+`interrupted`/`failed` and turns any half-done function into an error, never into "inspected".
+
+### Why "refresh never scans" is tested, not just promised
+The spec says reloading the page must not start a scan. Streamlit's `AppTest` runs the real page
+headlessly, so the test loads it, reruns it several times, and asserts that no run folder appears.
+It clicks Start Scan once and asserts exactly one run.
+
+### Colors, chosen like an engineer
+- Colors were checked with a palette validator for colorblind separation, not eyeballed. Purple for
+  "error" was too close to blue for colorblind users, so error became neutral charcoal.
+- Because a few pairs are only moderately separable for colorblind users, **every cell also shows its
+  letter** (U/P/I/S/R/X), and there's a legend and a table view. Color is never the only signal.
+- There's no green, because green reads as "safe", and inspected ≠ safe.
+
+### Privacy details
+Streamlit sends usage telemetry by default. We turned it off and bound the server to `localhost` so
+the dashboard isn't reachable from your network.
+
+---
+
+## Checkpoint: direction change (2026-11-14)
+
+After Milestone 4, the owner decided RepoMedic should be **language-agnostic**: any repo can be
+scanned, not only Python. The reasoning: real repositories are rarely single-language, so a
+Python-only scanner covers too little to be useful.
+
+What this means technically (to be designed next session):
+- About 70% of the system is already language-neutral: the scan loop, Claude calls, claim validation,
+  run files, heat map and dashboard.
+- The Python-specific parts are the **function inventory**, the **context builder** and
+  **verification**. The first two can move to per-language adapters (tree-sitter parses most popular
+  languages with one library).
+- Verification is the hard part: each language needs its own sandbox image, runner and anti-cheat
+  rules. The honest plan is full verification where it's built, and "inconclusive: verification not
+  supported for this language yet" elsewhere. Never pretend.
+
+Open feedback: the heat map works, but it looks lacklustre, partly because the demo repo has only 3
+functions. To revisit alongside the language-agnostic work.
+

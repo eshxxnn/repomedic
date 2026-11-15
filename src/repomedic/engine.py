@@ -43,6 +43,7 @@ class ScanConfig:
     model: str = "sonnet"
     verify: bool = False  # only ever set from an explicit CLI flag / UI checkbox
     context_budget_chars: int = DEFAULT_BUDGET_CHARS
+    run_id: str | None = None  # lets the dashboard know the run folder before the scan process starts
 
 
 @dataclass
@@ -73,7 +74,7 @@ def scan_repository(
 
     repo_root = Path(config.repo_path).resolve()
     snapshot = index_repository(repo_root, scope_cap=config.max_units, include_tests=config.include_tests)
-    store = RunStore.create(config.runs_dir)
+    store = RunStore.create(config.runs_dir, config.run_id)
     store.write_snapshot(snapshot)
 
     manifest = RunManifest(
@@ -182,15 +183,16 @@ def scan_repository(
                 break
         else:
             manifest.status = "completed"
-    except KeyboardInterrupt:
-        manifest.status = "interrupted"
-        manifest.status_detail = "stopped by user"
-        _close_dangling(snapshot, latest, record)
-        raise
     except ProviderUnavailable as e:
         manifest.status = "failed"
         manifest.status_detail = str(e)
         _close_dangling(snapshot, latest, record)
+    except BaseException as e:  # Ctrl-C, process termination, or an unexpected crash: record it honestly
+        interrupted = isinstance(e, KeyboardInterrupt) or not isinstance(e, Exception)
+        manifest.status = "interrupted" if interrupted else "failed"
+        manifest.status_detail = "stopped by user" if isinstance(e, KeyboardInterrupt) else f"{type(e).__name__}: {e}"[:300]
+        _close_dangling(snapshot, latest, record)
+        raise
     finally:
         manifest.finished_at = utcnow()
         refresh_manifest()

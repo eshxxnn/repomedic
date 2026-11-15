@@ -130,6 +130,7 @@ def scan(
     runs_dir: Path = typer.Option(Path("runs"), help="Where run artifacts are written."),
     fake: bool = typer.Option(False, help="Use the FAKE provider (plumbing test only; not AI output)."),
     verify: bool = typer.Option(False, help="Attempt to reproduce each finding in the restricted Docker sandbox (runs target code in a container)."),
+    run_id: str | None = typer.Option(None, hidden=True, help="Pre-assigned run id (used by the dashboard)."),
 ) -> None:
     """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
     from .engine import ScanConfig, scan_repository
@@ -151,7 +152,7 @@ def scan(
 
     try:
         store = scan_repository(
-            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify),
+            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id),
             progress_callback=on_progress,
             provider=provider,
         )
@@ -200,6 +201,19 @@ def fake_responder(system_prompt: str, user_prompt: str, schema: dict) -> dict:
             "oracle_basis": "none: fake provider", "oracle_source": "other", "confidence": "low",
         }],
     }
+
+
+@app.command()
+def dashboard(port: int = typer.Option(8501, help="Local port.")) -> None:
+    """Open the local dashboard (bound to localhost only, Streamlit telemetry off). Does not start a scan."""
+    import subprocess
+
+    script = Path(__file__).resolve().parents[2] / "app" / "dashboard.py"
+    raise typer.Exit(subprocess.call([
+        sys.executable, "-m", "streamlit", "run", str(script),
+        "--server.address", "localhost", "--server.port", str(port),
+        "--browser.gatherUsageStats", "false", "--server.runOnSave", "false",
+    ]))
 
 
 if __name__ == "__main__":
