@@ -732,3 +732,24 @@ verification, resume, real-repo results, next steps).
 
 Interview angle: *one diagram per question a reviewer asks: what talks to what, what happens to one
 function, when is something "proven", and what happens when things fail.*
+
+## Independent evaluation harness: `repomedic-eval` (2026-11-15)
+The owner proposed the real test: take a public repo, scan an **old release**, and check whether
+RepoMedic finds the bugs the maintainers **fixed later**, plus any others. The owner also required the
+test to be **separate from the project** and the answer key to be written **after** the run.
+
+So the harness is its own project (`repos/repomedic-eval`, command `rmeval`), and it never imports
+RepoMedic: it runs the CLI and reads the output files, like any outside tester. It contains no
+answers. Each case lives in its own workspace folder with its own git history, which proves the order:
+1. `init`: clone, export the old release **without git history** (so the scan can't see commit
+   messages or fixes), inventory it, write `rules.md` (what counts as a bug and as a match), commit.
+2. `run`: one RepoMedic run per case. Paused runs are resumed, never restarted, and every attempt is logged.
+3. `draft-key`: refused until results are saved. It lists every later commit and maps changed lines
+   to functions using RepoMedic's own inventory, so "same function" means the same thing everywhere.
+4. The key-builder writes `key.json` without opening the results, and `lock-key` commits it.
+5. `score`: candidate pairs are mechanical (same function); "same wrong behavior" and the triage of
+   other findings are recorded human/judge decisions. The scoreboard reports recall, Proven recall,
+   misses with reasons, precision, and false alarms among Proven findings on their own.
+
+Interview angle: *the answer key exists only after the run, its author never sees the results, and
+git history proves both. That's the difference between a benchmark and a demo.*
