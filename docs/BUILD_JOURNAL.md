@@ -773,3 +773,27 @@ owner asked to automate that (items 1–3 of the proposal):
 
 Interview angle: *rank evidence by strength. Mechanical re-execution beats a model judge, and a model
 judge is only trusted alongside a measured human agreement rate.*
+
+## First real evaluation and a stricter judge (2026-11-15)
+**Case:** `mandrewcito/signalrcore` (MIT). Scanned release 1.0.2; known bugs = fixes through 1.1.0
+(released after the model's training cutoff). 223 functions, all inspected, in about 50 minutes.
+**Result (first judge):** 8 of 10 known bugs found. All 8 were confirmed mechanically: RepoMedic's own
+saved experiment behaves correctly on the maintainers' fix commit. The 2 misses: a missing attribute in
+`__init__` that crashes a *different* method, and a callback that is never called (bugs of omission and
+bugs spread across methods are a known weak spot of one-function-at-a-time inspection).
+
+**What the run exposed in the eval itself:** the triage judge called 44 of 46 other findings real
+("100% precision"), which isn't credible. It had no verdict for "real but trivial" or "design choice",
+and it leaned towards agreeing. Fixes to the evaluator (not RepoMedic, so re-judging is fair):
+a severity scale and two precisions (*any defect* and *worth fixing*), skeptic-first prompting, two
+independent votes (Sonnet + Opus) that must agree, **decoys** (false claims built by swapping
+expected/actual on findings whose behavior was observed) to *measure* judge leniency, no "still buggy"
+replay hint, and `rejudge`, which archives the old decisions instead of overwriting them.
+Also added: a **plain-prompt baseline** (same model, same files, "find the bugs") scored by the same
+judges. It answers "what does RepoMedic add over just asking Claude?"
+
+signalrcore now counts as a **practice** case: if RepoMedic is changed because of its misses, a fresh
+held-back repo is needed for an honest score.
+
+Interview angle: *an evaluation that reports 100% precision is a broken evaluation. Calibrate the
+judge with planted errors before trusting its numbers.*
