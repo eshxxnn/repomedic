@@ -233,3 +233,57 @@ def test_python_dependencies_unblock_import(tmp_path):
     assert out.verdict == "reproduced" and "dependencies from requirements.txt" in v["environment"], out.reason
     out2, v2, _ = run(tmp_path / "noinstall", repo, "pkg/text.py::shout", [sp], line=5, install_deps=False)
     assert v2["blocker"] == "import_failed"
+
+
+@needs_docker
+def test_project_relative_imports_like_a_real_service(tmp_path):
+    # services/api is the project (has pyproject.toml); its code imports itself as `app.*`.
+    files = {
+        "services/api/pyproject.toml": "[project]\nname = 'api'\nversion = '0'\ndependencies = []\n",
+        "services/api/app/__init__.py": "",
+        "services/api/app/util.py": "def clamp(v):\n    return max(0, v)\n",
+        "services/api/app/logic.py": '''
+            from app.util import clamp
+
+            def pct(v):
+                """Return v clamped to [0, 100]."""
+                return clamp(v)
+        ''',
+    }
+    repo = write(tmp_path / "r", files)
+    sp = {"testable": True, "not_testable_reason": "", "oracle_quote": "Return v clamped to [0, 100].", "setup": "",
+          "control": {"call": "pct(50)", "observe": "", "expected": {"kind": "value", "value": "50"}},
+          "bug": {"call": "pct(150)", "observe": "", "expected": {"kind": "value", "value": "100"},
+                  "predicted_actual": {"kind": "value", "value": "150"}}, "rationale": "r"}
+    out, v, _ = run(tmp_path, repo, "services/api/app/logic.py::pct", [sp], line=5)
+    assert out.verdict == "reproduced", out.reason
+    assert v["observations"]["module"] == "app.logic"  # imported the way the project imports itself
+
+
+@needs_docker
+def test_setup_failure_gets_one_retry_with_the_error(tmp_path):
+    from repomedic.index import index_repository as idx
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "dev"
+    broken = {"testable": True, "not_testable_reason": "", "oracle_quote": "Return True when an integer score is 50 or higher.",
+              "setup": "threshold = UNDEFINED_NAME", "control": {"call": "is_passing(80)", "observe": "", "expected": {"kind": "value", "value": "True"}},
+              "bug": {"call": "is_passing(50)", "observe": "", "expected": {"kind": "value", "value": "True"},
+                      "predicted_actual": {"kind": "value", "value": "False"}}, "rationale": "r"}
+    fixed = {**broken, "setup": ""}
+    seen_prompts = []
+    calls = {"n": 0}
+
+    def r(system_prompt, user_prompt, schema):
+        if "determined" in schema.get("properties", {}):
+            return {"determined": True, "expected": {"kind": "value", "value": "True"}, "reasoning": "doc"}
+        seen_prompts.append(user_prompt)
+        calls["n"] += 1
+        return broken if calls["n"] == 1 else fixed
+
+    snap = idx(fixture)
+    unit = snap.unit("demo_math/grades.py::is_passing")
+    out = verify_finding(finding_for(unit, snap, 6), unit, read_unit_source(fixture, unit), "ctx", fixture, tmp_path / "ev",
+                         FakeProvider(r), (True, "t"))
+    v = json.loads((tmp_path / "ev" / "verdict.json").read_text())
+    assert out.verdict == "reproduced" and v["setup_rounds"] == 2, out.reason
+    assert "FAILED DURING SETUP" in seen_prompts[-1] and "UNDEFINED_NAME" in seen_prompts[-1]

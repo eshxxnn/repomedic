@@ -51,10 +51,16 @@ def main(spec_path):
     nonce = spec["nonce"]
     sys.path[:0] = spec["sys_path"]
     report = {"probes": []}
-    try:
-        mod = importlib.import_module(spec["module"])
-    except BaseException as e:  # noqa: BLE001 - we must report everything
-        report["import_error"] = f"{type(e).__name__}: {e}"[:1000]
+    mod, errors = None, []
+    for name in spec.get("modules") or [spec["module"]]:
+        try:
+            mod = importlib.import_module(name)
+            report["module"] = name
+            break
+        except BaseException as e:  # noqa: BLE001 - we must report everything
+            errors.append(f"{name}: {type(e).__name__}: {e}"[:500])
+    if mod is None:
+        report["import_error"] = " | ".join(errors)[:1500]
         print(f"{nonce} {json.dumps(report)}")
         return
     base_ns = {k: getattr(mod, k) for k in dir(mod) if not (k.startswith("__") and k.endswith("__"))}

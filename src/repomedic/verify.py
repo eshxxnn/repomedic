@@ -212,6 +212,35 @@ def module_import(unit: CodeUnit) -> tuple[str, list[str]]:
     return ".".join(parts), sys_path
 
 
+def module_candidates(unit: CodeUnit, project_dir: str = "") -> tuple[list[str], list[str]]:
+    """Ways the target module may be importable, best first, plus the sys.path that makes them work.
+
+    Projects usually import themselves relative to their own folder (where the manifest lives), e.g.
+    `services/api/app/main.py` is `app.main` when run from `services/api`. Fall back to repo-root naming.
+    """
+    modules: list[str] = []
+    paths: list[str] = []
+    if project_dir and unit.source_path.startswith(project_dir + "/"):
+        rel = unit.source_path[len(project_dir) + 1 : -3]
+        base = f"/repo/{project_dir}"
+        if rel.startswith("src/"):
+            rel = rel[4:]
+            paths.append(f"{base}/src")
+        paths.append(base)
+        parts = rel.split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        if parts:
+            modules.append(".".join(parts))
+    root_mod, root_paths = module_import(unit)
+    if root_mod not in modules:
+        modules.append(root_mod)
+    for rp in root_paths:
+        if rp not in paths:
+            paths.append(rp)
+    return modules, paths
+
+
 def module_top_level_names(repo_root: Path, unit: CodeUnit) -> set[str]:
     tree = ast.parse((repo_root / unit.source_path).read_bytes().decode("utf-8-sig"))
     names: set[str] = set()
@@ -598,13 +627,16 @@ BLOCKERS = {
     "rejected_before_run": "the experiment failed RepoMedic's checks even after repair",
     "not_testable": "judged not testable (needs real external services, timing or hardware)",
     "import_failed": "the target could not be loaded in the sandbox",
+    "setup_failed": "the experiment's setup kept failing before the bug input was tried",
     "no_result": "the experiment ran but reported no observations",
     "timeout": "the experiment timed out",
     "tampering": "the experiment modified the target (rejected)",
 }
+SETUP_RETRIES = 1  # extra rounds when the experiment dies in SETUP (before the bug probe produced anything)
 
 
-def _generate(provider: Provider, system: str, user: str, schema: dict, validate, evidence_dir: Path, testable_challenge: str):
+def _generate(provider: Provider, system: str, user: str, schema: dict, validate, evidence_dir: Path, testable_challenge: str,
+              log_name: str = "experiment_attempts.json"):
     """Ask for an experiment; send pre-run rejection reasons back up to MAX_REPAIRS times.
 
     `validate(raw) -> (spec | None, problems)`. The model never sees execution results here; only why
@@ -636,8 +668,28 @@ def _generate(provider: Provider, system: str, user: str, schema: dict, validate
         if attempt < MAX_REPAIRS:
             prompt = (user + "\n\nYOUR PREVIOUS EXPERIMENT WAS REJECTED BEFORE RUNNING (nothing was executed). "
                       "Return a corrected experiment that fixes ALL of these problems:\n- " + "\n- ".join(problems))
-    atomic_write_text(evidence_dir / "experiment_attempts.json", json.dumps(attempts, indent=2, default=str))
+    atomic_write_text(evidence_dir / log_name, json.dumps(attempts, indent=2, default=str))
     return spec, problems, model_info, len(attempts)
+
+
+def _setup_failure(is_py: bool, report: dict | None, res) -> str | None:
+    """If the experiment died before the BUG probe produced any outcome, return the error text.
+
+    Retrying in that case reveals nothing about the claim (the bug input was never evaluated), so it
+    doesn't weaken the 'never retry until it fails' guarantee.
+    """
+    if report is None:  # no nonce line at all: program crashed / failed to start
+        tail = "\n".join((res.stderr or res.stdout or "").strip().splitlines()[-12:])
+        return tail or f"exit code {res.returncode}, no output"
+    if "import_error" in report:
+        return f"could not import the target: {report['import_error']}"
+    probes = {p.get("name"): p for p in report.get("probes", [])}
+    bug = probes.get("bug") or {}
+    if bug.get("outcome") == "setup_error" or not bug:
+        ctl = probes.get("control") or {}
+        err = bug or ctl
+        return f"setup failed: {err.get('exc_type')}: {err.get('exc_msg', '')}"[:800]
+    return None
 
 
 def verify_finding(
@@ -658,9 +710,13 @@ def verify_finding(
     repo_root = Path(repo_root)
     is_py = unit.language == "python" and unit.kind != "chunk"
     flavor = "python" if is_py else "json"
+    total_info: dict = {"notional_cost_usd": 0.0}
 
-    def finish(verdict: Verdict, reason: str, model_info: dict | None = None, *, executed: bool = False,
-               blocker: str | None = None, **extra) -> VerificationOutcome:
+    def add_cost(info: dict) -> None:
+        total_info.update({k: v for k, v in info.items() if k != "notional_cost_usd"})
+        total_info["notional_cost_usd"] = float(total_info["notional_cost_usd"]) + float(info.get("notional_cost_usd") or 0)
+
+    def finish(verdict: Verdict, reason: str, *, executed: bool = False, blocker: str | None = None, **extra) -> VerificationOutcome:
         atomic_write_text(evidence_dir / "verdict.json", json.dumps({
             "finding_id": finding.finding_id, "verdict": verdict, "reason": reason, "decided_at": utcnow(),
             "decided_by": "deterministic harness (repomedic.verify.decide)", "prompt_version": PROMPT_VERSION,
@@ -668,7 +724,7 @@ def verify_finding(
             "executed": executed, "blocker": blocker, "blocker_label": BLOCKERS.get(blocker or "", None),
             "oracle_source": finding.oracle_source, "oracle_basis": finding.oracle_basis, **extra,
         }, indent=2, default=str))
-        return VerificationOutcome(verdict, reason, evidence_dir, model_info or {})
+        return VerificationOutcome(verdict, reason, evidence_dir, dict(total_info))
 
     ok, why = sandbox_ready
     if not ok:  # fail closed, and don't spend a model call on a test we can't run
@@ -679,11 +735,12 @@ def verify_finding(
                     + (f" from {', '.join(sorted(project.manifests))}" if project.manifests and install_deps else "")
                     + ", in-memory databases, temp files, and fakes for collaborators.")
 
-    # ---------------------------------------------------------------- 1. experiment (with repairs)
+    # ---------------------------------------------------------------- experiment prompt + validator
     if is_py:
         symbol = target_symbol(unit)
         protected = module_top_level_names(repo_root, unit)
         bindings = module_import_bindings(repo_root, unit)
+        modules, _ = module_candidates(unit, project.rel_dir)
 
         def validate(raw):
             try:
@@ -692,9 +749,10 @@ def verify_finding(
                 return None, [f"malformed experiment: {err['loc']}: {err['msg']}" for err in e.errors()[:8]]
             return sp, ([] if not sp.testable else lint_spec(sp, symbol, protected, bindings))
 
-        user = VERIFY_USER_TEMPLATE.format(context=context_text, **finding.model_dump())
-        spec, problems, model_info, n_attempts = _generate(provider, VERIFY_SYSTEM_PROMPT, user, verify_schema(), validate,
-                                                           evidence_dir, capabilities)
+        system, schema = VERIFY_SYSTEM_PROMPT, verify_schema()
+        base_user = VERIFY_USER_TEMPLATE.format(context=context_text, **finding.model_dump()) + (
+            f"\nThe target module is imported as `{modules[0]}` (the project folder `{project.rel_dir or '.'}` is on sys.path), "
+            "so the repository's own modules can be imported the same way the project imports them.\n")
     else:
         from .verify_generic import GENERIC_SYSTEM_PROMPT, GENERIC_USER_TEMPLATE, GenericSpec, check_generic, generic_schema
 
@@ -709,7 +767,8 @@ def verify_finding(
             return sp, ([] if not sp.testable else check_generic(sp, unit, existing, project.rel_dir))
 
         fields = finding.model_dump()
-        user = GENERIC_USER_TEMPLATE.format(
+        system, schema = GENERIC_SYSTEM_PROMPT, generic_schema()
+        base_user = GENERIC_USER_TEMPLATE.format(
             context=context_text, language=unit.language, kind=unit.kind, qualified_name=unit.qualified_name,
             source_path=unit.source_path, project_dir=project.rel_dir or "(repository root)", toolchain=project.toolchain.name,
             manifests=", ".join(sorted(project.manifests)) if project.manifests and install_deps else "(none)",
@@ -718,105 +777,123 @@ def verify_finding(
             predicted_actual_behavior=fields["predicted_actual_behavior"], oracle_source=fields["oracle_source"],
             oracle_basis=fields["oracle_basis"],
         )
-        spec, problems, model_info, n_attempts = _generate(provider, GENERIC_SYSTEM_PROMPT, user, generic_schema(), validate,
-                                                           evidence_dir, capabilities)
-    if spec is not None:
-        atomic_write_text(evidence_dir / "probe_spec.json", json.dumps(spec.model_dump(), indent=2))
-    if spec is None:
-        return finish("error", "test generation failed: " + "; ".join(problems)[:600], model_info,
-                      blocker="generation_failed", attempts=n_attempts)
-    if not spec.testable:
-        return finish("inconclusive", f"not testable in sandbox: {spec.not_testable_reason}", model_info,
-                      blocker="not_testable", attempts=n_attempts)
-    if problems:
-        return finish("error", "experiment rejected before running (after repair): " + "; ".join(problems), model_info,
-                      blocker="rejected_before_run", lint=problems, attempts=n_attempts)
 
-    # ---------------------------------------------------------------- 2. environment
-    extra: dict[str, list[str]] = {}
-    if not is_py:
-        from .verify_generic import extra_by_manager
+    # ---------------------------------------------------------------- generate -> build -> run (+ setup retry)
+    note = ""
+    total_attempts = 0
+    for round_no in range(SETUP_RETRIES + 1):
+        suffix = "" if round_no == 0 else f"_round{round_no + 1}"
+        spec, problems, info, n = _generate(provider, system, base_user + note, schema, validate, evidence_dir, capabilities,
+                                            log_name=f"experiment_attempts{suffix}.json")
+        add_cost(info)
+        total_attempts += n
+        if spec is not None:
+            atomic_write_text(evidence_dir / f"probe_spec{suffix}.json", json.dumps(spec.model_dump(), indent=2))
+        if spec is None:
+            return finish("error", "test generation failed: " + "; ".join(problems)[:600], blocker="generation_failed",
+                          attempts=total_attempts)
+        if not spec.testable:
+            return finish("inconclusive", f"not testable in sandbox: {spec.not_testable_reason}", blocker="not_testable",
+                          attempts=total_attempts)
+        if problems:
+            return finish("error", "experiment rejected before running (after repair): " + "; ".join(problems),
+                          blocker="rejected_before_run", lint=problems, attempts=total_attempts)
 
-        extra = extra_by_manager(spec)
-    try:
-        image, env_desc = environments.ensure_environment(project, install_deps, extra)
-    except environments.EnvironmentError_ as e:
-        atomic_write_text(evidence_dir / "environment_build.log", e.log or str(e))
-        return finish("inconclusive", f"{e} (see environment_build.log)", model_info, blocker="environment_failed",
-                      attempts=n_attempts)
-    except sandbox.SandboxUnavailable as e:
-        return finish("inconclusive", f"sandbox unavailable: {e}", model_info, blocker="sandbox_unavailable")
+        extra: dict[str, list[str]] = {}
+        if not is_py:
+            from .verify_generic import extra_by_manager
 
-    # ---------------------------------------------------------------- 3. run in a throwaway copy
-    nonce = "RMRESULT-" + secrets.token_hex(8)
-    ws = environments.make_workspace(repo_root)
-    target_before = target_after = None
-    try:
-        project_dir_in_ws = f"/repo/{project.rel_dir}" if project.rel_dir else "/repo"
-        base_env = {**dict(project.toolchain.run_env), "REPOMEDIC_NONCE": nonce, "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"}
-        if is_py:
-            module, sys_path = module_import(unit)
-            runner_spec = {
-                "nonce": nonce, "module": module, "sys_path": sys_path,
-                "probes": [
-                    {"name": "control", "setup": spec.setup, "call": spec.control.call, "observe": spec.control.observe},
-                    {"name": "bug", "setup": spec.setup, "call": spec.bug.call, "observe": spec.bug.observe},
-                ],
-            }
-            atomic_write_text(evidence_dir / "test_repro.py", _render_pytest(spec, module, finding))
-            with tempfile.TemporaryDirectory(prefix="repomedic-verify-") as tmp:
-                tmpd = Path(tmp)
-                shutil.copy(RUNNER_PATH, tmpd / "sandbox_runner.py")
-                (tmpd / "spec.json").write_text(json.dumps(runner_spec), encoding="utf-8")
+            extra = extra_by_manager(spec)
+        try:
+            image, env_desc = environments.ensure_environment(project, install_deps, extra)
+        except environments.EnvironmentError_ as e:
+            atomic_write_text(evidence_dir / "environment_build.log", e.log or str(e))
+            return finish("inconclusive", f"{e} (see environment_build.log)", blocker="environment_failed", attempts=total_attempts)
+        except sandbox.SandboxUnavailable as e:
+            return finish("inconclusive", f"sandbox unavailable: {e}", blocker="sandbox_unavailable")
+
+        nonce = "RMRESULT-" + secrets.token_hex(8)
+        ws = environments.make_workspace(repo_root)
+        target_before = target_after = None
+        try:
+            project_dir_in_ws = f"/repo/{project.rel_dir}" if project.rel_dir else "/repo"
+            base_env = {**dict(project.toolchain.run_env), "REPOMEDIC_NONCE": nonce, "HOME": "/tmp", "PYTHONDONTWRITEBYTECODE": "1"}
+            if is_py:
+                modules, sys_path = module_candidates(unit, project.rel_dir)
+                runner_spec = {
+                    "nonce": nonce, "module": modules[0], "modules": modules, "sys_path": sys_path,
+                    "probes": [
+                        {"name": "control", "setup": spec.setup, "call": spec.control.call, "observe": spec.control.observe},
+                        {"name": "bug", "setup": spec.setup, "call": spec.bug.call, "observe": spec.bug.observe},
+                    ],
+                }
+                atomic_write_text(evidence_dir / "test_repro.py", _render_pytest(spec, modules[0], finding))
+                with tempfile.TemporaryDirectory(prefix="repomedic-verify-") as tmp:
+                    tmpd = Path(tmp)
+                    shutil.copy(RUNNER_PATH, tmpd / "sandbox_runner.py")
+                    (tmpd / "spec.json").write_text(json.dumps(runner_spec), encoding="utf-8")
+                    res = sandbox.run_restricted(
+                        {tmpd: "/rm"}, ["python", "-I", "/rm/sandbox_runner.py", "/rm/spec.json"],
+                        timeout_s=SANDBOX_TIMEOUT_S, workdir=project_dir_in_ws, image=image, writable={ws: "/repo"},
+                        env=base_env, tmpfs_mb=256, memory="1g",
+                    )
+            else:
+                target_before = environments.file_hashes(ws, [unit.source_path])
+                for f in spec.files:
+                    dest = (ws / project.rel_dir / f.path) if project.rel_dir else (ws / f.path)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(f.content, encoding="utf-8", newline="\n")
+                atomic_write_text(evidence_dir / f"experiment_files{suffix}.json",
+                                  json.dumps([f.model_dump() for f in spec.files], indent=2))
+                prelude = ("[ -d /deps/proj/node_modules ] && [ ! -e node_modules ] && ln -s /deps/proj/node_modules node_modules; "
+                           "[ -d /deps/cargo ] && cp -r /deps/cargo /tmp/cargo 2>/dev/null; "
+                           "[ -d /deps/m2 ] && cp -r /deps/m2 /tmp/m2 2>/dev/null && export MAVEN_OPTS=-Dmaven.repo.local=/tmp/m2; "
+                           "true; ")
                 res = sandbox.run_restricted(
-                    {tmpd: "/rm"}, ["python", "-I", "/rm/sandbox_runner.py", "/rm/spec.json"],
-                    timeout_s=SANDBOX_TIMEOUT_S, workdir=project_dir_in_ws, image=image, writable={ws: "/repo"},
-                    env=base_env, tmpfs_mb=256, memory="1g",
+                    {}, ["sh", "-c", prelude + spec.run_command], timeout_s=GENERIC_TIMEOUT_S, workdir=project_dir_in_ws,
+                    image=image, writable={ws: "/repo"}, env=base_env, tmpfs_mb=1024, memory="2g", cpus="2", pids=512,
                 )
-        else:
-            target_before = environments.file_hashes(ws, [unit.source_path])
-            for f in spec.files:
-                dest = (ws / project.rel_dir / f.path) if project.rel_dir else (ws / f.path)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(f.content, encoding="utf-8", newline="\n")
-            atomic_write_text(evidence_dir / "experiment_files.json", json.dumps([f.model_dump() for f in spec.files], indent=2))
-            prelude = ("[ -d /deps/proj/node_modules ] && [ ! -e node_modules ] && ln -s /deps/proj/node_modules node_modules; "
-                       "[ -d /deps/cargo ] && cp -r /deps/cargo /tmp/cargo 2>/dev/null; "
-                       "[ -d /deps/m2 ] && cp -r /deps/m2 /tmp/m2 2>/dev/null && export MAVEN_OPTS=-Dmaven.repo.local=/tmp/m2; "
-                       "true; ")
-            res = sandbox.run_restricted(
-                {}, ["sh", "-c", prelude + spec.run_command], timeout_s=GENERIC_TIMEOUT_S, workdir=project_dir_in_ws,
-                image=image, writable={ws: "/repo"}, env=base_env, tmpfs_mb=1024, memory="2g", cpus="2", pids=512,
-            )
-            target_after = environments.file_hashes(ws, [unit.source_path])
-    except sandbox.SandboxUnavailable as e:
+                target_after = environments.file_hashes(ws, [unit.source_path])
+        except sandbox.SandboxUnavailable as e:
+            environments.remove_workspace(ws)
+            return finish("inconclusive", f"sandbox unavailable: {e}", blocker="sandbox_unavailable")
         environments.remove_workspace(ws)
-        return finish("inconclusive", f"sandbox unavailable: {e}", model_info, blocker="sandbox_unavailable")
-    environments.remove_workspace(ws)
 
-    execution = {
-        "environment": env_desc, "command": res.command, "returncode": res.returncode, "timed_out": res.timed_out,
-        "limits": res.limits, "stdout_tail": res.stdout[-4000:], "stderr_tail": res.stderr[-4000:],
-    }
-    atomic_write_text(evidence_dir / "execution.json", json.dumps(execution, indent=2))
-    if res.timed_out:
-        return finish("inconclusive", f"sandbox timed out after {res.limits.get('timeout_s')}s", model_info, executed=True,
-                      blocker="timeout", attempts=n_attempts)
-    if not is_py and target_before != target_after:
-        return finish("error", "the experiment modified the target's source file; rejected as tampering", model_info,
-                      executed=True, blocker="tampering", attempts=n_attempts)
-    line = next((ln for ln in reversed(res.stdout.splitlines()) if ln.startswith(nonce + " ")), None)
-    if line is None:
+        execution = {
+            "round": round_no + 1, "environment": env_desc, "command": res.command, "returncode": res.returncode,
+            "timed_out": res.timed_out, "limits": res.limits, "stdout_tail": res.stdout[-4000:], "stderr_tail": res.stderr[-4000:],
+        }
+        atomic_write_text(evidence_dir / f"execution{suffix}.json", json.dumps(execution, indent=2))
+        if suffix:
+            atomic_write_text(evidence_dir / "execution.json", json.dumps(execution, indent=2))
+        if res.timed_out:
+            return finish("inconclusive", f"sandbox timed out after {res.limits.get('timeout_s')}s", executed=True,
+                          blocker="timeout", attempts=total_attempts)
+        if not is_py and target_before != target_after:
+            return finish("error", "the experiment modified the target's source file; rejected as tampering",
+                          executed=True, blocker="tampering", attempts=total_attempts)
+        line = next((ln for ln in reversed(res.stdout.splitlines()) if ln.startswith(nonce + " ")), None)
+        report = None
+        if line is not None:
+            try:
+                report = json.loads(line[len(nonce) + 1 :])
+            except json.JSONDecodeError:
+                report = None
+        failure = _setup_failure(is_py, report, res)
+        if failure and round_no < SETUP_RETRIES:
+            note = ("\n\nYOUR PREVIOUS EXPERIMENT FAILED DURING SETUP, before the bug input was exercised, so nothing was "
+                    "learned about the claim. Fix the setup (imports, fixtures, paths, fakes) and return a corrected "
+                    "experiment. Error:\n" + failure[:1500])
+            continue
+        break
+
+    if report is None:
         tail = (res.stderr or res.stdout).strip().splitlines()[-1:] or ["no output"]
         return finish("inconclusive", f"experiment ran (exit {res.returncode}) but reported no observations: {tail[0][:200]}",
-                      model_info, executed=True, blocker="no_result", attempts=n_attempts)
-    try:
-        report = json.loads(line[len(nonce) + 1 :])
-    except json.JSONDecodeError:
-        return finish("inconclusive", "experiment output was not valid JSON", model_info, executed=True, blocker="no_result")
+                      executed=True, blocker="no_result", attempts=total_attempts, setup_rounds=round_no + 1)
     atomic_write_text(evidence_dir / "observations.json", json.dumps(report, indent=2))
 
-    # ---------------------------------------------------------------- 4. deterministic verdict
+    # ---------------------------------------------------------------- deterministic verdict
     file_lines = (repo_root / unit.source_path).read_bytes().decode("utf-8-sig").splitlines()
     if is_py:
         grounded = oracle_grounded(spec, finding, unit_source)
@@ -826,8 +903,8 @@ def verify_finding(
         grounded = oracle_grounded(spec, finding, oracle_source_text(file_lines, unit))
     verdict, reason = decide(spec, report, grounded, flavor)
     if "import_error" in report:
-        return finish(verdict, reason, model_info, executed=True, blocker="import_failed", attempts=n_attempts)
-    blocker = "tampering" if "rejected as tampering" in reason else None
+        return finish(verdict, reason, executed=True, blocker="import_failed", attempts=total_attempts, setup_rounds=round_no + 1)
+    blocker = "tampering" if "rejected as tampering" in reason else ("setup_failed" if failure else None)
     blind_status = "not_run"
     if verdict == "reproduced":
         if is_py:
@@ -838,8 +915,7 @@ def verify_finding(
             header, doc = generic_spec_view(file_lines, unit)
             blind_status, blind_rec = blind_oracle_check(spec, unit_source, provider, header=header, doc=doc, flavor="json")
         atomic_write_text(evidence_dir / "blind_oracle.json", json.dumps({"status": blind_status, **blind_rec}, indent=2, default=str))
-        extra_cost = float((blind_rec.get("model_info") or {}).get("notional_cost_usd") or 0)
-        model_info["notional_cost_usd"] = float(model_info.get("notional_cost_usd") or 0) + extra_cost
+        add_cost(blind_rec.get("model_info") or {})
         if blind_status == "disagree":
             judged = (blind_rec.get("response") or {}).get("expected", {})
             verdict, reason = "inconclusive", (
@@ -852,5 +928,5 @@ def verify_finding(
             reason += "; blind spec check: documentation alone does not determine the outcome"
         else:
             reason += "; blind spec check agrees with the oracle expectation"
-    return finish(verdict, reason, model_info, executed=True, blocker=blocker, oracle_grounding=grounded[1],
-                  blind_oracle=blind_status, observations=report, attempts=n_attempts, environment=env_desc)
+    return finish(verdict, reason, executed=True, blocker=blocker, oracle_grounding=grounded[1], blind_oracle=blind_status,
+                  observations=report, attempts=total_attempts, setup_rounds=round_no + 1, environment=env_desc)
