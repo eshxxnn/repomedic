@@ -1,7 +1,8 @@
 # Getting started with RepoMedic
 
 This guide takes you from a fresh clone to your first proven bug in about 15 minutes.
-It was built and tested on Windows 11. The same commands should work on macOS and Linux.
+It was built and tested on Windows 11. The commands are the same on macOS and Linux.
+**On a Mac, read [macOS notes](#macos-notes) first.**
 
 ## 1. What you need
 
@@ -120,6 +121,35 @@ what each file means.
 | "changed since this run started" on resume | the code changed; start a new scan instead |
 | first verified scan of a project is slow | it is building a cached image of that project's dependencies; later scans reuse it |
 | dashboard port already in use | `uv run repomedic dashboard --port 8502` |
+
+## macOS notes
+
+RepoMedic has no Windows-only code, but it hasn't been run on a Mac yet. Please report anything that breaks.
+
+**Install the prerequisites** (with [Homebrew](https://brew.sh)):
+
+```bash
+xcode-select --install          # provides git, if you don't have it yet
+brew install uv
+brew install --cask docker      # Docker Desktop; open it once from Applications and let it finish starting
+```
+
+Install Claude Code from https://docs.claude.com/en/docs/claude-code/setup, then run `claude` once and sign in.
+
+**Then follow sections 2–5 unchanged.** Use macOS paths when scanning, e.g.
+`uv run repomedic scan ~/code/my-project --verify`.
+
+**Things to know:**
+- **Apple Silicon (M1–M4):** sandbox images are pulled for ARM automatically. If one isn't available
+  for ARM, findings in that language show *"could not build the sandbox environment"*. Python, Node,
+  Go, Rust, Java, C and Ruby images all support ARM.
+- **Docker file sharing:** RepoMedic shares the scanned repo and temporary folders (under
+  `/var/folders`) with containers. Both are shared by Docker Desktop's default settings. If you
+  changed *Settings → Resources → File sharing*, make sure your code folder and `/var/folders` are
+  listed.
+- **Docker resources:** the defaults are fine. Each sandbox is capped at its own memory/CPU limits.
+- **`claude` not found** after installing: open a new terminal (or check `which claude`), or set
+  `export REPOMEDIC_CLAUDE_BIN=/path/to/claude`.
 
 ## 8. Run the tests
 
