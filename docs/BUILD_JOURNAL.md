@@ -714,3 +714,21 @@ the independent blind check, which sees just the signature and docs, reaches the
 The asterisk stays visible. The weakness, to revisit: the blind judge is the same model family and
 also leans on the name, so agreement is real but not fully independent evidence.
 
+
+### Result after resume (2026-11-15)
+The usage-limited run was resumed and finished: **42/42 functions inspected, 0 failed, 9/9 findings
+executed, 5 proven** (up from 3). The two new proofs (`main.py:82` back upload wipes `device_meta`;
+`store.py:46` setting `device_meta` erases `additional_images`) are exactly the two that previously
+died on `No module named 'app'` and in setup, so the D58 fixes worked on real code. The 4 still
+inconclusive all ran: `logic.py:88` was verified before D60 existed (a fresh run would apply PROVEN\*),
+and three were held back by blind-check disagreement. At least one (`main.py:71`) is a format
+mismatch (`'x'` vs `['x']`), not a real dispute; to fix before QA.
+
+## Documentation and architecture diagram (2026-11-15)
+Added `docs/ARCHITECTURE.md`: system overview, scan pipeline, verification decision flow, run
+lifecycle/failure handling, artifact layout, module map and security boundaries, as Mermaid diagrams
+that render on GitHub and in VS Code. README refreshed to the current state (any-language
+verification, resume, real-repo results, next steps).
+
+Interview angle: *one diagram per question a reviewer asks: what talks to what, what happens to one
+function, when is something "proven", and what happens when things fail.*
