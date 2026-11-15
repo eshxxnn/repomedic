@@ -3,7 +3,7 @@
 On-demand, local, coverage-guided AI bug discovery for Python repositories, with
 evidence-based reproduction in a locked-down Docker sandbox and a function-level heat map.
 
-**Status:** Milestone 0 (environment) and Milestone 1 (inventory) are done. Next is Milestone 2 (AI scan loop).
+**Status:** Milestones 0–3 done (environment, inventory, real AI scan loop, Docker reproduction). Next is Milestone 4 (dashboard and heat map).
 
 ## Quick start
 
@@ -12,6 +12,9 @@ uv sync
 uv run repomedic doctor --docker-probe        # Claude Code subscription auth + sandbox isolation check
 uv run repomedic doctor --smoke               # one tiny model call (no code sent)
 uv run repomedic index fixtures/dev --list    # import-free function inventory
+uv run repomedic scan fixtures/dev             # real AI scan (uses your Claude subscription)
+uv run repomedic scan fixtures/dev --verify    # + reproduce findings in the locked-down Docker sandbox
+uv run repomedic scan fixtures/dev --fake      # plumbing test only, no AI
 uv run pytest -q
 ```
 

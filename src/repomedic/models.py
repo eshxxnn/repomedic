@@ -84,3 +84,113 @@ class Snapshot(BaseModel):
             if u.unit_id == unit_id:
                 return u
         raise KeyError(unit_id)
+
+
+# --------------------------------------------------------------------------- scan records
+
+InspectionStatus = Literal["unseen", "in_progress", "completed", "error"]
+FindingStatus = Literal["suspected", "reproduced", "confirmed", "not_reproduced", "inconclusive", "error"]
+Category = Literal[
+    "logic_error", "boundary_condition", "off_by_one", "wrong_operator", "null_or_none_handling",
+    "exception_handling", "type_error", "state_mutation", "resource_handling", "concurrency",
+    "contract_violation", "security", "other",
+]
+OracleSource = Literal[
+    "docstring", "type_hint", "function_name", "caller_usage", "callee_contract",
+    "language_semantics", "comment", "other",
+]
+Confidence = Literal["high", "medium", "low"]
+
+
+class ModelHypothesis(BaseModel):
+    """Exactly what the model returns for one suspected bug (untrusted until validated)."""
+
+    line_number: int
+    code_snippet: str  # verbatim text from that line, used to validate the citation
+    category: Category
+    title: str
+    trigger: str  # concrete input / state that exposes the bug
+    expected_behavior: str
+    predicted_actual_behavior: str
+    oracle_basis: str  # WHY the expected behavior is correct
+    oracle_source: OracleSource
+    confidence: Confidence
+
+
+class ModelInspection(BaseModel):
+    summary: str  # what the model checked, even when it found nothing
+    hypotheses: list[ModelHypothesis] = Field(default_factory=list)
+
+
+class Finding(BaseModel):
+    """A validated hypothesis persisted in findings.json."""
+
+    finding_id: str
+    unit_id: str
+    unit_sha256: str  # ties the finding to the exact code version inspected
+    snapshot_hash: str
+    file_path: str
+    line_number: int
+    code_snippet: str
+    category: Category
+    description: str
+    trigger: str
+    expected_behavior: str
+    predicted_actual_behavior: str
+    oracle_basis: str
+    oracle_source: OracleSource
+    confidence: Confidence
+    status: FindingStatus = "suspected"
+    validation_notes: list[str] = Field(default_factory=list)
+    verification_dir: str | None = None
+
+
+class RejectedHypothesis(BaseModel):
+    hypothesis: ModelHypothesis
+    reason: str
+
+
+class InspectionRecord(BaseModel):
+    """One line of inspections.jsonl. Latest record per unit_id wins."""
+
+    unit_id: str
+    unit_sha256: str
+    snapshot_hash: str
+    inspection_status: InspectionStatus
+    started_at: str
+    finished_at: str | None = None
+    context_ids: list[str] = Field(default_factory=list)
+    model_info: dict = Field(default_factory=dict)
+    summary: str | None = None
+    hypothesis_ids: list[str] = Field(default_factory=list)
+    rejected: list[RejectedHypothesis] = Field(default_factory=list)
+    error_reason: str | None = None
+
+
+RunStatus = Literal["running", "completed", "aborted", "interrupted", "failed"]
+
+
+class RunManifest(BaseModel):
+    """runs/<run_id>/run.json. Counts are always derived from inspection records."""
+
+    run_id: str
+    repo_root: str  # sanitized display path
+    snapshot_hash: str
+    provider: str
+    provider_kind: Literal["real", "fake"]
+    model: str
+    eligible_units: int
+    selected_units: int
+    attempted_units: int = 0
+    completed_units: int = 0
+    failed_units: int = 0
+    findings_total: int = 0
+    findings_by_status: dict[str, int] = Field(default_factory=dict)
+    rejected_hypotheses: int = 0
+    notional_cost_usd: float = 0.0
+    exclusion_counts: dict[str, int] = Field(default_factory=dict)
+    status: RunStatus = "running"
+    status_detail: str | None = None
+    verify_enabled: bool = False
+    started_at: str
+    finished_at: str | None = None

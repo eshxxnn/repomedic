@@ -121,5 +121,86 @@ def index_cmd(
         typer.echo(f"Wrote {out}")
 
 
+@app.command()
+def scan(
+    repo: Path = typer.Argument(..., help="Path to an authorized local Python repository."),
+    max_units: int | None = typer.Option(None, "--max-units", min=1, help="Scope cap: inspect only the first N eligible functions."),
+    include_tests: bool = typer.Option(False, help="Also scan test code."),
+    model: str = typer.Option("sonnet", help="Claude model alias for inspection calls."),
+    runs_dir: Path = typer.Option(Path("runs"), help="Where run artifacts are written."),
+    fake: bool = typer.Option(False, help="Use the FAKE provider (plumbing test only; not AI output)."),
+    verify: bool = typer.Option(False, help="Attempt to reproduce each finding in the restricted Docker sandbox (runs target code in a container)."),
+) -> None:
+    """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
+    from .engine import ScanConfig, scan_repository
+    from .provider import FakeProvider
+
+    provider = FakeProvider(responder=fake_responder) if fake else None
+    if fake:
+        typer.echo("*** TEST/FAKE PROVIDER: results are canned, NOT AI bug discovery ***")
+
+    def on_progress(ev) -> None:
+        if ev.phase == "in_progress":
+            typer.echo(f"[{ev.index}/{ev.total}] {ev.unit_id} ...", nl=False)
+        elif ev.phase == "verifying":
+            typer.echo(f" verifying {ev.message} ...", nl=False)
+        elif ev.phase in ("completed", "error"):
+            c = ev.counts
+            tail = f" ERROR: {ev.message}" if ev.phase == "error" else ""
+            typer.echo(f" {ev.phase}  (findings so far: {c.get('findings_total', 0)}){tail}")
+
+    try:
+        store = scan_repository(
+            ScanConfig(repo_path=repo, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify),
+            progress_callback=on_progress,
+            provider=provider,
+        )
+    except (ProviderUnavailable, IndexError_) as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(2)
+
+    m = store.read_manifest()
+    typer.echo("")
+    typer.echo(f"Run        : {m.run_id}  [{m.status}]" + (f" - {m.status_detail}" if m.status_detail else ""))
+    typer.echo(f"Provider   : {m.provider} ({m.provider_kind}) model={m.model}")
+    typer.echo(f"Coverage   : {m.completed_units}/{m.selected_units} inspected, {m.failed_units} failed, {m.eligible_units} eligible")
+    typer.echo(f"Findings   : {m.findings_total} {m.findings_by_status}  (rejected hypotheses: {m.rejected_hypotheses})")
+    typer.echo(f"Notional $ : {m.notional_cost_usd:.4f} (list-price estimate; subscription usage is not billed per call)")
+    for f in store.read_findings():
+        typer.echo(f"  - [{f.status}] {f.file_path}:{f.line_number} {f.description}  ({f.confidence})")
+        for note in f.validation_notes:
+            if note.startswith("verification:"):
+                typer.echo(f"      {note}")
+    typer.echo(f"Artifacts  : {store.dir}")
+
+
+def fake_responder(system_prompt: str, user_prompt: str, schema: dict) -> dict:
+    """Deterministic canned output for plumbing tests: flags the last line of every function
+    whose name has an even length. Obviously not a bug detector."""
+    import re
+
+    if "testable" in schema.get("properties", {}):
+        return {"testable": False, "not_testable_reason": "FAKE provider does not write experiments", "oracle_quote": "",
+                "setup": "", "control": {"call": "", "observe": "", "expected": {"kind": "value", "value": "None"}},
+                "bug": {"call": "", "observe": "", "expected": {"kind": "value", "value": "None"},
+                        "predicted_actual": {"kind": "value", "value": "None"}}, "rationale": "fake"}
+    m = re.search(r"unit: (\S+)\s+lines (\d+)-(\d+)", user_prompt)
+    if not m:
+        return {"summary": "FAKE: no target found", "hypotheses": []}
+    name, last = m.group(1), int(m.group(3))
+    if len(name.split(".")[-1]) % 2:
+        return {"summary": "FAKE provider: nothing flagged.", "hypotheses": []}
+    line = re.search(rf"^\s*{last} \| (.*)$", user_prompt, re.MULTILINE)
+    return {
+        "summary": "FAKE provider: canned hypothesis for plumbing tests.",
+        "hypotheses": [{
+            "line_number": last, "code_snippet": (line.group(1).strip() if line else ""),
+            "category": "other", "title": "FAKE finding (plumbing test)", "trigger": "n/a",
+            "expected_behavior": "n/a (fake)", "predicted_actual_behavior": "n/a (fake provider)",
+            "oracle_basis": "none: fake provider", "oracle_source": "other", "confidence": "low",
+        }],
+    }
+
+
 if __name__ == "__main__":
     app()
