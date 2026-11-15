@@ -25,6 +25,7 @@ from heatmap import build_figure, legend_items  # noqa: E402
 
 from repomedic.artifacts import RunStore, list_runs  # noqa: E402
 from repomedic.launch import launch_scan  # noqa: E402
+from repomedic.remote import RemoteError, looks_remote, parse_remote  # noqa: E402
 from repomedic.view import STATUS_LABEL, RunView, UnitView, build_run_view  # noqa: E402
 
 RUNS_DIR = Path(os.environ.get("REPOMEDIC_RUNS_DIR", Path(__file__).resolve().parents[1] / "runs"))
@@ -57,7 +58,7 @@ scan_active = launch is not None and launch.running()
 
 with st.form("scan_form", border=True):
     c1, c1b, c2, c3, c4 = st.columns([4, 1.6, 1.2, 1.2, 1.6])
-    repo = c1.text_input("Local repository path", placeholder=r"C:\path\to\any\repo")
+    repo = c1.text_input("Repository (local path or URL)", placeholder=r"C:\path\to\repo  or  https://github.com/owner/repo")
     section = c1b.text_input("Section (optional)", placeholder="e.g. frontend", help="Scan only this folder of the repo")
     max_units = c2.number_input("Max units", min_value=0, value=0, step=1, help="0 = all eligible functions/chunks")
     model = c3.selectbox("Model", ["sonnet", "haiku", "opus"], help="Claude model used via your subscription")
@@ -68,8 +69,19 @@ with st.form("scan_form", border=True):
     st.caption("Selected source code is sent to Claude through your subscription. Only scan code you're authorized to share.")
 
 if submitted and not scan_active:
-    if not repo.strip() or not Path(repo.strip()).expanduser().is_dir():
-        st.error("Enter the path of an existing local folder.")
+    target = repo.strip()
+    problem = None
+    if not target:
+        problem = "Enter a local folder path or a repository URL."
+    elif looks_remote(target):
+        try:
+            parse_remote(target)
+        except RemoteError as e:
+            problem = str(e)
+    elif not Path(target).expanduser().is_dir():
+        problem = "Enter the path of an existing local folder (or a repository URL)."
+    if problem:
+        st.error(problem)
     else:
         ss.launch = launch_scan(
             repo.strip(), RUNS_DIR, model=model, verify=verify, max_units=int(max_units) or None,

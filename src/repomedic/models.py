@@ -205,7 +205,8 @@ class RunManifest(BaseModel):
     """runs/<run_id>/run.json. Counts are always derived from inspection records."""
 
     run_id: str
-    repo_root: str  # sanitized display path
+    repo_root: str  # sanitized display path, or "<host>/<owner>/<repo>@<commit>" for cloned repos
+    source: dict = Field(default_factory=lambda: {"kind": "local"})  # {"kind": "git", "url", "commit", "ref"} for URLs
     snapshot_hash: str
     provider: str
     provider_kind: Literal["real", "fake"]

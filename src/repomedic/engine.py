@@ -28,6 +28,7 @@ from .verify import VerificationOutcome, verify_finding
 from .context import DEFAULT_BUDGET_CHARS, build_bounded_context
 from .index import index_repository, read_unit_source
 from .models import Finding, InspectionRecord, RunManifest
+from .remote import fetch_repo, looks_remote
 from .provider import ClaudeCodeProvider, Provider, ProviderCallError, ProviderUnavailable
 from .scanner import PROMPT_VERSION, SYSTEM_PROMPT, build_user_prompt, output_schema, parse_model_output, validate_hypotheses
 
@@ -36,7 +37,7 @@ MAX_CONSECUTIVE_ERRORS = 3  # e.g. usage limit reached / auth expired: stop inst
 
 @dataclass
 class ScanConfig:
-    repo_path: Path
+    repo_path: Path | str  # local folder, or a repository URL (https://github.com/owner/repo)
     runs_dir: Path = Path("runs")
     max_units: int | None = None
     include_tests: bool = False
@@ -73,14 +74,23 @@ def scan_repository(
     if config.verify:
         sandbox_ready = _sandbox_ready()
 
-    repo_root = Path(config.repo_path).resolve()
+    source: dict = {"kind": "local"}
+    if looks_remote(str(config.repo_path)):
+        emit(ProgressEvent("", Path(config.runs_dir), 0, 0, "", "fetching", {}, str(config.repo_path)))
+        fetched = fetch_repo(str(config.repo_path), Path(config.runs_dir) / "_repos")
+        repo_root = fetched.path
+        source = {"kind": "git", "url": fetched.spec.display, "commit": fetched.commit, "ref": fetched.spec.ref,
+                  "reused_cache": fetched.reused_cache}
+    else:
+        repo_root = Path(config.repo_path).resolve()
     snapshot = index_repository(repo_root, scope_cap=config.max_units, include_tests=config.include_tests, section=config.section)
     store = RunStore.create(config.runs_dir, config.run_id)
     store.write_snapshot(snapshot)
 
     manifest = RunManifest(
         run_id=store.run_id,
-        repo_root=snapshot.repo_root_display,
+        repo_root=(f"{source['url']}@{source['commit'][:12]}" if source["kind"] == "git" else snapshot.repo_root_display),
+        source=source,
         snapshot_hash=snapshot.snapshot_hash,
         provider=provider.name,
         provider_kind=provider.kind,

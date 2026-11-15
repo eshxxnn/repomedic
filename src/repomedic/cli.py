@@ -13,6 +13,7 @@ import typer
 from . import sandbox
 from .index import IndexError_, index_repository
 from .provider import ClaudeCodeProvider, ProviderCallError, ProviderUnavailable
+from .remote import RemoteError
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="On-demand AI bug discovery for local Python repos.")
 
@@ -89,17 +90,23 @@ def doctor(
 
 @app.command("index")
 def index_cmd(
-    repo: Path = typer.Argument(..., help="Path to an authorized local Python repository."),
+    repo: str = typer.Argument(..., help="Local repository path, or a repository URL (https://github.com/owner/repo)."),
     max_units: int | None = typer.Option(None, "--max-units", min=1, help="Scope cap: inspect only the first N eligible functions."),
     include_tests: bool = typer.Option(False, help="Also inventory test files/directories."),
     out: Path | None = typer.Option(None, help="Write the full snapshot JSON here."),
     list_units: bool = typer.Option(False, "--list", help="Print every eligible unit."),
     section: str | None = typer.Option(None, help="Only this repo-relative folder."),
 ) -> None:
-    """Inventory code units in any language WITHOUT importing or running any target code."""
+    """Inventory code units in any language WITHOUT importing or running any target code. Accepts a URL too."""
+    from .remote import fetch_repo, looks_remote
+
     try:
+        if looks_remote(str(repo)):
+            fetched = fetch_repo(str(repo), Path("runs") / "_repos")
+            typer.echo(f"Fetched    : {fetched.label}" + (" (cached)" if fetched.reused_cache else ""))
+            repo = fetched.path
         snap = index_repository(repo, scope_cap=max_units, include_tests=include_tests, section=section)
-    except IndexError_ as e:
+    except (IndexError_, RemoteError) as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2)
 
@@ -128,7 +135,7 @@ def index_cmd(
 
 @app.command()
 def scan(
-    repo: Path = typer.Argument(..., help="Path to an authorized local Python repository."),
+    repo: str = typer.Argument(..., help="Local repository path, or a repository URL (https://github.com/owner/repo)."),
     max_units: int | None = typer.Option(None, "--max-units", min=1, help="Scope cap: inspect only the first N eligible functions."),
     include_tests: bool = typer.Option(False, help="Also scan test code."),
     model: str = typer.Option("sonnet", help="Claude model alias for inspection calls."),
@@ -149,6 +156,8 @@ def scan(
     def on_progress(ev) -> None:
         if ev.phase == "in_progress":
             typer.echo(f"[{ev.index}/{ev.total}] {ev.unit_id} ...", nl=False)
+        elif ev.phase == "fetching":
+            typer.echo(f"Fetching {ev.message} (shallow clone into the local cache)...")
         elif ev.phase == "verifying":
             typer.echo(f" verifying {ev.message} ...", nl=False)
         elif ev.phase in ("completed", "error"):
@@ -162,7 +171,7 @@ def scan(
             progress_callback=on_progress,
             provider=provider,
         )
-    except (ProviderUnavailable, IndexError_) as e:
+    except (ProviderUnavailable, IndexError_, RemoteError) as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2)
 
