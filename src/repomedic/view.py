@@ -22,8 +22,8 @@ STATUS_LABEL = {
     "U": "Unseen",
     "P": "In progress",
     "I": "Inspected (no finding; NOT a safety claim)",
-    "S": "Suspected (unverified hypothesis)",
-    "R": "Reproduced (executable evidence)",
+    "S": "Not yet proven (AI-reported bug, not run yet)",
+    "R": "Proven (code was run and failed)",
     "X": "Error / incomplete",
 }
 REPRODUCED_STATUSES = {"reproduced", "confirmed"}

@@ -138,17 +138,17 @@ HEADLINE = {
     "U": ("Not looked at yet.", "info"),
     "P": ("Being inspected right now…", "info"),
     "I": ("Inspected. The AI found nothing it could back up with evidence. This is not a guarantee there are no bugs.", "success"),
-    "S": ("The AI suspects a problem here. It has not been proven by running the code.", "warning"),
-    "R": ("A problem was demonstrated: the code was run and misbehaved exactly as predicted.", "error"),
+    "S": ("Bug reported, not yet proven. The AI found a specific problem by reading the code; RepoMedic has not run the code to confirm it.", "warning"),
+    "R": ("Proven bug: RepoMedic ran the code and it misbehaved exactly as reported.", "error"),
     "X": ("The inspection failed, so this code was not actually checked.", "error"),
 }
 FINDING_STATUS = {
-    "reproduced": ("🔴", "Proven: the code was run and failed exactly as predicted"),
-    "confirmed": ("🔴", "Confirmed by an independent check"),
-    "suspected": ("🟠", "Suspected, not tested (verification was off for this scan)"),
-    "inconclusive": ("🟠", "Suspected, could not be tested"),
-    "error": ("🟠", "Suspected, the test attempt was rejected or broke"),
-    "not_reproduced": ("⚪", "Tested: the code behaved correctly, so the claim is not supported"),
+    "reproduced": ("🔴", "PROVEN: RepoMedic ran the code and it failed exactly as reported"),
+    "confirmed": ("🔴", "CONFIRMED by an independent check"),
+    "suspected": ("🟠", "NOT YET PROVEN: verification was off for this scan"),
+    "inconclusive": ("🟠", "NOT YET PROVEN: RepoMedic couldn't run a test for this one"),
+    "error": ("🟠", "NOT YET PROVEN: the test attempt failed to run"),
+    "not_reproduced": ("⚪", "DISPROVEN: RepoMedic ran the code and it behaved correctly"),
 }
 ORACLE_SOURCE = {
     "docstring": "the function's documentation", "comment": "a code comment", "type_hint": "the declared types",
@@ -178,28 +178,31 @@ def render_detail(uv: UnitView, store: RunStore) -> None:
     if uv.stale_evidence:
         st.warning(f"{uv.stale_evidence} older evidence record(s) were ignored because the code has changed since.")
 
-    if rec is not None and rec.summary:
-        st.markdown("**What the AI checked**")
-        st.markdown(rec.summary)
-
-    if uv.findings:
-        st.markdown(f"**Findings ({len(uv.findings)})**")
-    for f in uv.findings:
+    lang = u.language if u.language in ("python", "javascript", "typescript", "java", "go", "rust", "c", "cpp") else None
+    for n, f in enumerate(uv.findings, start=1):
         icon, label = FINDING_STATUS.get(f.status, ("", f.status))
         with st.container(border=True):
-            st.markdown(f"{icon} **{f.description}**")
-            st.caption(f"{label} · confidence: {f.confidence} · {f.category.replace('_', ' ')}")
-            st.markdown(f"**Where:** line {f.line_number}")
-            st.code(f.code_snippet, language=u.language if u.language in ("python", "javascript", "typescript", "java", "go", "rust", "c", "cpp") else None)
+            st.markdown(f"{icon} **Bug {n}: {f.description}**")
+            st.caption(f"{label} · confidence: {f.confidence}")
+            if f.impact:
+                st.markdown(f"**What goes wrong:** {f.impact}")
             st.markdown(
-                f"**The claim:** when *{f.trigger}*, it should **{f.expected_behavior.rstrip('.')}**, "
-                f"but it will **{f.predicted_actual_behavior.rstrip('.')}**."
+                f"**Example:** `{f.trigger}` → should **{f.expected_behavior.rstrip('.')}**, "
+                f"actually **{f.predicted_actual_behavior.rstrip('.')}**."
             )
-            st.markdown(f"**Why it should:** {f.oracle_basis}  \n*(based on {ORACLE_SOURCE.get(f.oracle_source, f.oracle_source)})*")
+            st.markdown(f"**Where:** line {f.line_number}")
+            st.code(f.code_snippet, language=lang)
+            if f.suggested_fix:
+                st.markdown(f"**How to fix:** {f.suggested_fix}")
+            st.markdown(f"**Why this is a bug:** {f.oracle_basis}  \n*(based on {ORACLE_SOURCE.get(f.oracle_source, f.oracle_source)})*")
             if f.verification_dir:
                 render_verification(store.dir / f.verification_dir)
             elif f.status == "suspected":
-                st.caption("Tick \"Verify findings\" when starting a scan to have RepoMedic try to prove or disprove this.")
+                st.caption("To prove or disprove it, start a scan with \"Verify findings\" ticked.")
+
+    if rec is not None and rec.summary:
+        with st.expander("What the AI checked in this function"):
+            st.markdown(rec.summary)
 
     if rec is not None and rec.rejected:
         with st.expander(f"{len(rec.rejected)} claim(s) thrown out: they didn't match the real source code"):

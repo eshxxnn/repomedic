@@ -301,3 +301,13 @@ def test_call_structured_surfaces_cli_errors(monkeypatch):
         cmd, 1, json.dumps({"subtype": "error_max_turns", "is_error": True}), ""))
     with pytest.raises(ProviderCallError):
         ClaudeCodeProvider(binary=Path("claude.exe")).call_structured("s", "u", {})
+
+
+def test_findings_must_carry_impact_and_suggested_fix(passing_unit):
+    s = output_schema()["properties"]["hypotheses"]["items"]
+    assert {"impact", "suggested_fix"} <= set(s["required"])
+    assert "suggested_fix" in SYSTEM_PROMPT and "SMALLEST concrete input" in SYSTEM_PROMPT
+    snap, u, src = passing_unit
+    h = hyp(6, "return score > 50", impact="A score of exactly 50 is graded FAIL.", suggested_fix="Use >= instead of >.")
+    f, _ = validate_hypotheses(ModelInspection.model_validate({"summary": "s", "hypotheses": [h]}), u, src, snap.snapshot_hash)
+    assert f[0].impact.startswith("A score of exactly 50") and f[0].suggested_fix == "Use >= instead of >."

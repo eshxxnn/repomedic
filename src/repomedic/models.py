@@ -128,6 +128,8 @@ class ModelHypothesis(BaseModel):
     oracle_basis: str  # WHY the expected behavior is correct
     oracle_source: OracleSource
     confidence: Confidence
+    impact: str = ""  # what goes wrong for a user/caller, one plain sentence
+    suggested_fix: str = ""  # plain-language direction for the fix (RepoMedic never edits code)
 
 
 class ModelInspection(BaseModel):
@@ -153,6 +155,8 @@ class Finding(BaseModel):
     oracle_basis: str
     oracle_source: OracleSource
     confidence: Confidence
+    impact: str = ""
+    suggested_fix: str = ""
     status: FindingStatus = "suspected"
     validation_notes: list[str] = Field(default_factory=list)
     verification_dir: str | None = None

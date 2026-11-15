@@ -180,6 +180,8 @@ def scan(
     typer.echo(f"Notional $ : {m.notional_cost_usd:.4f} (list-price estimate; subscription usage is not billed per call)")
     for f in store.read_findings():
         typer.echo(f"  - [{f.status}] {f.file_path}:{f.line_number} {f.description}  ({f.confidence})")
+        if f.suggested_fix:
+            typer.echo(f"      fix: {f.suggested_fix}")
         for note in f.validation_notes:
             if note.startswith("verification:"):
                 typer.echo(f"      {note}")

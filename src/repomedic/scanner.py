@@ -24,7 +24,7 @@ from .models import (
 )
 
 MAX_HYPOTHESES = 5
-PROMPT_VERSION = "scan-v2"
+PROMPT_VERSION = "scan-v3"
 
 SYSTEM_PROMPT = """\
 You are RepoMedic's code inspector: a meticulous senior software engineer, fluent in every mainstream
@@ -46,7 +46,20 @@ Report a hypothesis ONLY if you can name:
   - a verbatim copy of the code on that line (`code_snippet`),
   - a concrete trigger (specific argument values or state),
   - what SHOULD happen vs what WILL happen with that trigger,
-  - why the expected behavior is correct (oracle_basis).
+  - why the expected behavior is correct (oracle_basis),
+  - the real-world impact, and a concrete suggested fix.
+
+Every report is read by a busy developer who has never seen this code. Write it so they can act on it
+in under a minute:
+  - title: one plain sentence naming the defect (no jargon, no code dumps).
+  - impact: one sentence on what goes wrong for a user or caller ("uploads lose their metadata",
+    "a score of exactly 50 is graded FAIL").
+  - trigger: the SMALLEST concrete input that shows it, e.g. `is_passing(50)` or
+    `image_uri="https://x/desktop.jpg"`. One line, never a whole data structure.
+  - expected_behavior / predicted_actual_behavior: short phrases (under ~15 words each), e.g.
+    "returns True" / "returns False".
+  - suggested_fix: a specific change in plain words, e.g. "use >= instead of >" or "match 'op' only as
+    a whole word / set-code prefix like 'OP01-'". Give direction, not a full rewrite.
 
 Do NOT report: style issues, naming, missing type hints, performance, missing docs, "could be more
 robust" suggestions, or input validation for inputs that callers/contract never pass. Do not report
@@ -83,10 +96,12 @@ def output_schema() -> dict:
             "oracle_basis": {"type": "string", "description": "Why the expected behavior is correct."},
             "oracle_source": {"type": "string", "enum": list(get_args(OracleSource))},
             "confidence": {"type": "string", "enum": list(get_args(Confidence))},
+            "impact": {"type": "string", "description": "One sentence: what goes wrong for a user or caller."},
+            "suggested_fix": {"type": "string", "description": "Plain-language direction for the fix."},
         },
         "required": [
             "line_number", "code_snippet", "category", "title", "trigger", "expected_behavior",
-            "predicted_actual_behavior", "oracle_basis", "oracle_source", "confidence",
+            "predicted_actual_behavior", "oracle_basis", "oracle_source", "confidence", "impact", "suggested_fix",
         ],
         "additionalProperties": False,
     }
@@ -185,6 +200,8 @@ def validate_hypotheses(
                 oracle_basis=h.oracle_basis,
                 oracle_source=h.oracle_source,
                 confidence=h.confidence,
+                impact=h.impact,
+                suggested_fix=h.suggested_fix,
                 validation_notes=notes,
             )
         )

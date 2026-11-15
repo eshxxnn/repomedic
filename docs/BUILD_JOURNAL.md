@@ -594,3 +594,40 @@ tabs, status codes). The new one answers the reader's actual questions, in order
 5. Everything technical (blind-judge answer, Docker command, raw experiment, test file) sits in a
    single "Technical evidence" expander for anyone who wants to audit it.
 
+---
+
+## Clickable map and actionable findings (2026-11-15)
+
+### Clicking the map now opens the function
+Plotly's treemap only zooms when clicked, and Streamlit can't tell Python which block was clicked.
+So the treemap became a tiny custom component: Python computes the layout with the standard
+*squarified treemap* algorithm (it packs rectangles so their areas match line counts while keeping
+them as square as possible), and the browser just draws boxes. Click a function → its details open;
+click a folder/file → zoom in; breadcrumbs zoom out. All repo text is inserted as plain text, never
+as HTML, so a malicious function name can't inject script into the dashboard.
+
+### "Suspected" was vague, so every finding is now actionable
+Owner feedback: a suspicion with no clear direction is bad practice. The owner chose to keep
+unproven findings visible, but each one must now tell a developer, in under a minute:
+- **What goes wrong** (impact): "uploads lose their metadata".
+- **Example**: the *smallest* input that shows it: `is_passing(50)` → should return True, actually False.
+- **Where**: the line and code.
+- **How to fix**: a specific direction: "check `session.get("qa") is not None` instead of `"qa" in session`".
+- **Why this is a bug**: which documentation or contract it violates.
+- **Status in plain words**: *Proven* (we ran it and it failed), *Not yet proven* (AI-reported, not run),
+  or *Disproven* (we ran it and it was fine).
+
+These fields are required by the JSON schema, so the model can't skip them, and the prompt gives
+concrete examples of good, short phrasing.
+
+Real result on `onepiece-pregrade` (Sonnet, 42 units): 9 findings, each with a concrete fix, e.g.
+*"Remove the bare 'op' check; match 'onepiece' or a set-code pattern such as `op\d{2}`"*. Reading the
+code by hand confirms at least three are genuine bugs (the `"op"` substring, the always-true
+`"qa" in session` check, and uploads wiping `device_meta`).
+
+### Why keep unproven findings at all? (interview angle)
+Proof needs a sandbox that can run the code, and that isn't possible for every language or every
+bug yet. Hiding unproven findings would throw away real bugs like the three above. Labelling them
+honestly ("Not yet proven") and making them actionable gives the developer value now, while the
+verifier keeps raising the bar for the ones it *can* test.
+
