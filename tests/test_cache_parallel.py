@@ -128,3 +128,27 @@ def test_fake_provider_runs_never_use_the_cache(tmp_path):
     p = FakeProvider(flag_even)
     scan_repository(ScanConfig(repo_path=repo, runs_dir=runs), provider=p)
     assert p.calls == 3 and not (runs / "_cache").exists()
+
+
+def test_prompts_are_identical_across_processes(tmp_path):
+    """The cache key is the prompt text, so prompts must not depend on hash randomisation (set order)."""
+    import os
+    import subprocess
+    import sys
+
+    src = Path(__file__).resolve().parents[1] / "fixtures" / "facts"
+    code = ("import sys, hashlib\n"
+            "from repomedic.index import index_repository\nfrom repomedic.context import build_batch_context\n"
+            "from repomedic.facts import FactIndex\nfrom repomedic.patterns import build_patterns\n"
+            "from repomedic.clones import build_clones\n"
+            "p = sys.argv[1]; s = index_repository(p); fi = FactIndex.build(s, p)\n"
+            "pi = build_patterns(s, p); ci = build_clones(s, p, threshold=0.3)\n"
+            "h = hashlib.sha256()\n"
+            "for u in s.units: h.update(build_batch_context(s, p, [u], fi, patterns=pi, clones=ci).text.encode())\n"
+            "print(h.hexdigest())\n")
+    outs = set()
+    for seed in ("1", "2", "3"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        outs.add(subprocess.run([sys.executable, "-c", code, str(src)], capture_output=True, text=True, env=env,
+                                check=True).stdout.strip())
+    assert len(outs) == 1

@@ -194,8 +194,12 @@ def scan(
     typer.echo("Where the time and tokens went:")
     for line in metrics.format_report(m.usage):
         typer.echo("  " + line)
-    for f in store.read_findings():
-        typer.echo(f"  - [{f.status}] {f.file_path}:{f.line_number} {f.description}  ({f.confidence})")
+    found = sorted(store.read_findings(), key=lambda f: -(f.score or 0.0))  # most likely real first; none hidden
+    if found and found[0].score_basis:
+        typer.echo(f"Ranked by likelihood of being real ({found[0].score_basis.split(';')[0]}):")
+    for f in found:
+        likely = f" {int(round((f.score or 0) * 100))}%" if f.score is not None else ""
+        typer.echo(f"  - [{f.status}]{likely} {f.file_path}:{f.line_number} {f.description}  ({f.confidence})")
         if f.suggested_fix:
             typer.echo(f"      fix: {f.suggested_fix}")
         for note in f.validation_notes:
@@ -298,6 +302,45 @@ def usage(
                f"{m.findings_total} findings")
     for line in metrics.format_report(data):
         typer.echo("  " + line)
+
+
+@app.command()
+def calibrate(
+    labels: Path = typer.Argument(..., help='JSONL, one line per judged finding: {"run": "<run folder>", "finding_id": "f-...", "real": true}'),
+    runs_dir: Path = typer.Option(Path("runs"), help="Where the calibration is saved (<runs-dir>/_calibration.json)."),
+) -> None:
+    """Fit the finding score (D73) to findings that were judged real / not real. Use dev repos only."""
+    from .scoring import FEATURES, Model, brier, fit
+
+    rows, repos = [], set()
+    for n, line in enumerate(labels.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        store = RunStore(Path(rec["run"]))
+        f = next((x for x in store.read_findings() if x.finding_id == rec["finding_id"]), None)
+        if f is None or not f.score_features:
+            typer.echo(f"  skip line {n}: finding {rec['finding_id']} not found or not scored", err=True)
+            continue
+        rows.append(({k: f.score_features.get(k, 0.0) for k in FEATURES}, int(bool(rec["real"]))))
+        repos.add(store.read_manifest().repo_root)
+    if len(rows) < 20:
+        typer.echo(f"error: only {len(rows)} usable labels; at least 20 are needed (more, from several repos, is better)", err=True)
+        raise typer.Exit(2)
+    prior = Model()
+    # 5-fold cross-validation: how well do weights fitted WITHOUT a finding predict it?
+    folds = [rows[i::5] for i in range(5)]
+    cv = [brier(fold, Model(weights=fit([r for j, g in enumerate(folds) if j != i for r in g]))) for i, fold in enumerate(folds) if fold]
+    model = Model(weights=fit(rows), basis=f"calibrated on {len(rows)} labelled findings from {len(repos)} repo(s)")
+    model.save(runs_dir / "_calibration.json")
+    typer.echo(f"Labels: {len(rows)} ({sum(y for _, y in rows)} real) from {len(repos)} repo(s)")
+    typer.echo(f"Brier score (0 best, 0.25 = coin flip): prior {brier(rows, prior):.3f} -> held-out {sum(cv) / len(cv):.3f}")
+    typer.echo("Weights (log-odds; prior -> fitted):")
+    for k in ("bias", *FEATURES):
+        typer.echo(f"  {k:<14} {prior.weights[k]:+.2f} -> {model.weights[k]:+.2f}")
+    typer.echo(f"Saved {runs_dir / '_calibration.json'}; new scans in this runs folder use it.")
+    if len(repos) < 3:
+        typer.echo("note: fewer than 3 repos; these weights may not generalise. Never calibrate on the repo you score.")
 
 
 @app.command()

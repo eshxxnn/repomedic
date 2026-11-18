@@ -115,7 +115,8 @@ def build_clones(snapshot: Snapshot, repo_root: Path | str, threshold: float = T
         if sim >= threshold:
             found[a].append((b, round(sim, 2)))
             found[b].append((a, round(sim, 2)))
-    idx.groups = {k: sorted(v, key=lambda x: -x[1]) for k, v in found.items()}
+    # ties broken by name: set order changes between processes, and the prompt (and its cache key) must not
+    idx.groups = {k: sorted(v, key=lambda x: (-x[1], x[0])) for k, v in found.items()}
     return idx
 
 

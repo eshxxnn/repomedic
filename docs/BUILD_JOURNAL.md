@@ -1096,3 +1096,39 @@ context didn't cost recall. Only functions that gained context were re-asked; th
 Interview angle: *association-rule mining (support and confidence) and MinHash/LSH are decades-old,
 well-understood techniques. Using them to give the model whole-repo evidence it can't otherwise see is
 where they add value on top of "just ask the AI".*
+
+## 2026-11-18 — Roadmap step 6: a score for "how likely is this real?"
+
+### Why
+The first evaluation showed most findings were real but many were minor: only 39% were "worth fixing". The
+owner's rule is to keep unproven findings visible, so the answer isn't to hide anything: it's to put the most
+likely real ones first.
+
+### How: logistic regression, explained
+Each finding gets features: was it proven by running code, disproven, inconclusive? Was the expected
+behavior written down (docstring) or guessed from the name? How confident was the model? Did a whole-repo
+fact or pattern point at this function? Does it have near-copies?
+
+A logistic model turns them into a probability:
+`p = 1 / (1 + e^-(bias + w1*x1 + w2*x2 + ...))`.
+Each weight is in *log-odds*: +2.6 for "proven" means proof multiplies the odds of being real by e^2.6, about 13x.
+
+### Prior first, calibration when there's data
+There isn't enough labelled data yet: one judged repo, and it's the practice case. Fitting to it would just
+memorise signalrcore. So:
+- **Default: a prior.** Hand-set weights, each written down with its reasoning, and every score is labelled
+  "uncalibrated prior". It's a principled ranking, not a measured probability.
+- **`repomedic calibrate`:** give it findings judged real / not real (by a person or the eval harness, from
+  dev repos) and it fits the weights by logistic regression. The fit is *regularised toward the prior*:
+  20 labels nudge the weights, they don't throw away the reasoning. It reports the **Brier score** (mean
+  squared error of the probabilities: 0 is perfect, 0.25 is a coin flip) on **held-out folds**, i.e. on
+  findings the fit didn't see. Only then does "70%" mean "about 70% of findings like this were real".
+
+### A determinism bug the demo exposed (D74)
+Re-running the same 60 functions should have been all cache hits, but 6 were re-asked. Two near-copies with
+the same similarity were listed in Python-set order, and set order changes between processes. Identical code
+produced slightly different prompts, so different cache keys. Fixed by breaking ties by name, plus a test that
+builds every prompt under three different hash seeds and requires identical text.
+
+Interview angle: *a score is only a probability once it's calibrated on held-out data. Until then, label it a
+prior and use it for ranking. And if your cache key is a prompt, the prompt builder has to be deterministic.*

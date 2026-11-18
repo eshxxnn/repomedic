@@ -32,6 +32,8 @@ from .cache import InspectionCache
 from .clones import build_clones
 from .facts import FactIndex
 from .patterns import build_patterns
+from .scoring import Model as ScoringModel
+from .scoring import features as scoring_features
 from .index import index_repository, read_unit_source
 from .models import Finding, InspectionRecord, RunManifest
 from .remote import fetch_repo, looks_remote
@@ -203,6 +205,16 @@ def scan_repository(
         clone_index = build_clones(snapshot, repo_root)  # D72: near-copies (MinHash + LSH)
     except Exception:  # noqa: BLE001
         clone_index = None
+    scoring_model = ScoringModel.load(Path(config.runs_dir) / "_calibration.json")
+
+    def has_static_lead(unit_id: str) -> bool:
+        """A fact warning (D64) or repo pattern (D71) points at this function."""
+        if pattern_index is not None and pattern_index.for_unit(unit_id):
+            return True
+        unit = snapshot.unit(unit_id)
+        cf = facts_index.for_unit(unit) if facts_index is not None else None
+        short = unit.qualified_name.split(".")[-1].split("@")[0]
+        return bool(cf and any(f"{short}()" in w for w in cf.warnings))
 
     cache = (InspectionCache(Path(config.runs_dir) / "_cache" / "inspections")
              if config.use_cache and provider.kind == "real" else None)
@@ -425,11 +437,25 @@ def scan_repository(
         _close_dangling(snapshot, latest, record)
         raise
     finally:
+        try:
+            _score_findings(findings, scoring_model, has_static_lead, clone_index)
+            store.write_findings(findings)
+        except Exception:  # noqa: BLE001 - a scoring problem must never lose the run's results
+            pass
         manifest.finished_at = utcnow()
         refresh_manifest()
         metrics.deactivate(meter_token)
         emit(ProgressEvent(store.run_id, store.dir, total, total, "", "finished", counts(), manifest.status))
     return store
+
+
+def _score_findings(findings: list[Finding], model, has_static_lead, clone_index) -> None:
+    for f in findings:
+        x = scoring_features(f, static_lead=has_static_lead(f.unit_id),
+                             has_copies=bool(clone_index is not None and clone_index.for_unit(f.unit_id)))
+        f.score_features = x
+        f.score = round(model.probability(x), 3)
+        f.score_basis = f"{model.basis}; {model.explain(x)}"
 
 
 class ResumeError(ValueError):

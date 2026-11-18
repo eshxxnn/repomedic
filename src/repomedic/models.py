@@ -161,6 +161,9 @@ class Finding(BaseModel):
     proof_qualifier: str = ""  # "inferred_oracle_confirmed" = PROVEN* (provisional rule D60)
     validation_notes: list[str] = Field(default_factory=list)
     verification_dir: str | None = None
+    score: float | None = None  # probability this is a real bug, for ranking (D73); never used to hide findings
+    score_basis: str = ""  # "uncalibrated prior ..." or "calibrated on N labelled findings ..." + top reasons
+    score_features: dict[str, float] = Field(default_factory=dict)  # kept so labelled findings can calibrate later
 
 
 class RejectedHypothesis(BaseModel):

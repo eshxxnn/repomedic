@@ -32,6 +32,7 @@ uv run repomedic scan fixtures/dev --verify    # + prove findings in the Docker 
 uv run repomedic scan https://github.com/owner/repo --max-units 20 --verify   # GitHub repo, first 20 functions
 uv run repomedic scan --resume <run_id>        # continue after a usage limit / interruption
 uv run repomedic replay <run_id> --against C:\path\to\fixed\version   # re-run saved experiments on other code (no AI)
+uv run repomedic calibrate labels.jsonl          # fit the 'likely real' score to judged findings (dev repos only)
 uv run repomedic usage <run_id>                # where a run's time and tokens went, phase by phase
 uv run repomedic scan fixtures/dev --fake      # plumbing test only, no AI
 uv run repomedic dashboard                     # http://localhost:8501 (Start Scan / Resume from the page)

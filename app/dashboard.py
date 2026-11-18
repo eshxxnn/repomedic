@@ -186,14 +186,16 @@ def render_detail(uv: UnitView, store: RunStore) -> None:
         st.warning(f"{uv.stale_evidence} older evidence record(s) were ignored because the code has changed since.")
 
     lang = u.language if u.language in ("python", "javascript", "typescript", "java", "go", "rust", "c", "cpp") else None
-    for n, f in enumerate(uv.findings, start=1):
+    for n, f in enumerate(sorted(uv.findings, key=lambda x: -(x.score or 0.0)), start=1):  # most likely real first
         icon, label = FINDING_STATUS.get(f.status, ("", f.status))
         if f.status == "reproduced" and f.proof_qualifier == "inferred_oracle_confirmed":
             label = ("PROVEN*: RepoMedic ran the code and it failed as reported. *The correct behavior was inferred from the "
                      "function's name (no documentation) and independently confirmed by a blind check. Provisional rule, under review.")
         with st.container(border=True):
             st.markdown(f"{icon} **Bug {n}: {f.description}**")
-            st.caption(f"{label} · confidence: {f.confidence}")
+            likely = (f" · likely real: {int(round(f.score * 100))}%" if f.score is not None else "")
+            st.caption(f"{label} · confidence: {f.confidence}{likely}",
+                       help=(f"How likely this is a real bug, from all the evidence: {f.score_basis}" if f.score_basis else None))
             if f.impact:
                 st.markdown(f"**What goes wrong:** {f.impact}")
             st.markdown(
