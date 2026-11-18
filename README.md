@@ -38,7 +38,7 @@ uv run repomedic dashboard                     # http://localhost:8501 (Start Sc
 uv run pytest -q
 ```
 
-Useful scan options: `--max-units N` (inspect only the first N functions), `--batch-size N` (economy mode: up to N functions of one class/file per model call; default 1, the most thorough; batching halves cost but found fewer bugs in our A/B), `--include-tests`,
+Useful scan options: `--max-units N` (inspect only the first N functions), `--no-cache` (ask again even for prompts answered before; by default identical prompts reuse saved answers), `--parallel N` (calls in flight; off by default, no speed-up on a subscription in our test), `--batch-size N` (economy mode: up to N functions of one class/file per model call; default 1, the most thorough; batching halves cost but found fewer bugs in our A/B), `--include-tests`,
 `--model sonnet|opus`, `--no-install-deps` (with `--verify`: don't build a dependencies image).
 
 **Requirements:** Claude Code signed in with a claude.ai subscription, and Docker Desktop

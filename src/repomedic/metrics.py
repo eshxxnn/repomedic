@@ -18,12 +18,13 @@ spent without every function in between having to pass a meter along. With no ac
 
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 
-PHASES = ("inspection", "verification_model", "sandbox", "dependency_setup", "workspace")
+PHASES = ("inspection", "inspection_cache_hits", "verification_model", "sandbox", "dependency_setup", "workspace")
 TOKEN_FIELDS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
 
 
@@ -43,6 +44,7 @@ class Meter:
     buckets: dict[str, Bucket] = field(default_factory=lambda: {p: Bucket() for p in PHASES})
     wall_seconds: float = 0.0  # summed over every attempt (a resumed run adds to it)
     _started: float | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     # ---------------------------------------------------------------- wall clock
     def start(self) -> None:
@@ -57,6 +59,10 @@ class Meter:
 
     # ---------------------------------------------------------------- recording
     def add(self, phase: str, seconds: float = 0.0, calls: int = 1, **tokens) -> None:
+        with self._lock:  # parallel model calls report from worker threads
+            self._add(phase, seconds, calls, **tokens)
+
+    def _add(self, phase: str, seconds: float = 0.0, calls: int = 1, **tokens) -> None:
         b = self.buckets.setdefault(phase, Bucket())
         b.calls += calls
         b.seconds += float(seconds or 0.0)
@@ -181,7 +187,7 @@ def format_report(usage: dict) -> list[str]:
         return ["(no usage recorded for this run)"]
     wall = usage.get("wall_seconds") or 0.0
     labels = {"inspection": "Inspection (model)", "verification_model": "Verification (model)",
-              "sandbox": "Sandbox runs (Docker)", "dependency_setup": "Dependency images",
+              "sandbox": "Sandbox runs (Docker)", "dependency_setup": "Dependency images", "inspection_cache_hits": "Reused (cache hits)",
               "workspace": "Workspace copies"}
     lines = [f"{'phase':<24}{'calls':>7}{'time':>10}{'share':>7}{'tokens in':>12}{'cached':>8}{'tokens out':>12}"]
     for name, row in usage["phases"].items():

@@ -14,7 +14,9 @@ scheduler, queue, daemon or background trigger.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,11 +28,12 @@ from . import metrics, sandbox
 from .artifacts import RunStore, derive_counts, utcnow
 from .verify import VerificationOutcome, verify_finding
 from .context import DEFAULT_BUDGET_CHARS, MAX_BATCH_UNITS, BatchContext, build_batch_context, plan_batches
+from .cache import InspectionCache
 from .facts import FactIndex
 from .index import index_repository, read_unit_source
 from .models import Finding, InspectionRecord, RunManifest
 from .remote import fetch_repo, looks_remote
-from .provider import ClaudeCodeProvider, Provider, ProviderCallError, ProviderLimitReached, ProviderUnavailable
+from .provider import ClaudeCodeProvider, Provider, ProviderCallError, ProviderLimitReached, ProviderUnavailable, StructuredResult
 from .scanner import PROMPT_VERSION, SYSTEM_PROMPT, build_user_prompt, output_schema, parse_model_output, validate_hypotheses
 
 # A unit that can't be inspected never ends a run: it is retried once, then marked X and the scan moves
@@ -53,6 +56,8 @@ class ScanConfig:
     context_budget_chars: int = DEFAULT_BUDGET_CHARS
     run_id: str | None = None  # lets the dashboard know the run folder before the scan process starts
     resume_run_id: str | None = None  # continue an aborted/interrupted run instead of starting a new one
+    parallel: int = 1  # model calls in flight at once (prefetch); results are still processed in order, D69
+    use_cache: bool = True  # reuse answers for byte-identical prompts (real provider only), D69
     batch_size: int = 1  # functions of one class/file per model call; 1 = one call per function (default, D65 A/B)
 
 
@@ -189,18 +194,35 @@ def scan_repository(
     except Exception:  # noqa: BLE001 - facts are leads; losing them must never stop a scan
         facts_index = None
 
+    cache = (InspectionCache(Path(config.runs_dir) / "_cache" / "inspections")
+             if config.use_cache and provider.kind == "real" else None)
+
     def ask(units: list) -> tuple[dict | None, BatchContext, object, Exception | None]:
         """One model call for ``units`` (retried once). Returns (parsed by ref, context, result, error)."""
         ctx = build_batch_context(snapshot, repo_root, units, facts_index)
         store.write_context(ctx.context_id, ctx.text)
         refs = list(ctx.refs)
+        user = build_user_prompt(ctx.text, refs)
+        key = None
+        if cache is not None:
+            key = InspectionCache.key(provider=provider.name, model=getattr(provider, "model", ""), prompt_version=PROMPT_VERSION,
+                                      system_prompt=SYSTEM_PROMPT, user_prompt=user, schema=schema)
+            hit = cache.get(key)
+            if hit is not None:
+                parsed, entry_errors = parse_model_output(hit["output"], refs)
+                if parsed and not entry_errors:
+                    metrics.record_seconds("inspection_cache_hits", 0.0)
+                    info = {**hit["model_info"], "cache_hit": True, "cache_key": key[:16], "notional_cost_usd": 0.0}
+                    return parsed, ctx, StructuredResult(output=hit["output"], model_info=info), None
         last: Exception | None = None
         for _try in range(UNIT_RETRIES + 1):  # transient problems get one more try
             try:
-                result = provider.call_structured(SYSTEM_PROMPT, build_user_prompt(ctx.text, refs), schema)
+                result = provider.call_structured(SYSTEM_PROMPT, user, schema)
                 parsed, entry_errors = parse_model_output(result.output, refs)
                 if not parsed and entry_errors:  # nothing usable at all: treat like malformed output
                     raise next(iter(entry_errors.values()))
+                if cache is not None and not entry_errors and len(parsed) == len(refs):
+                    cache.put(key, result.output, result.model_info)  # only complete, valid answers are reused
                 return parsed, ctx, result, None
             except (ProviderUnavailable, ProviderLimitReached):
                 raise
@@ -208,7 +230,7 @@ def scan_repository(
                 last = e
         return None, ctx, None, last
 
-    def inspect_batch(batch: list) -> bool:
+    def inspect_batch(batch: list, prefetched: Future | None = None) -> bool:
         """Inspect a batch (one file + container). Every unit ends completed or with a reason. True = stop the run."""
         nonlocal consecutive_errors
         started = utcnow()
@@ -264,7 +286,10 @@ def scan_repository(
             if not pending:
                 break
             try:
-                parsed, ctx, result, err = ask(pending)
+                if _round == 0 and prefetched is not None and len(pending) == len(batch):
+                    parsed, ctx, result, err = prefetched.result()  # re-raises a usage limit / auth failure here
+                else:
+                    parsed, ctx, result, err = ask(pending)
             except (ProviderUnavailable, ProviderLimitReached):
                 raise
             except Exception as e:  # noqa: BLE001 - an internal error is per batch, never per run
@@ -349,10 +374,23 @@ def scan_repository(
         todo = [uid for uid in snapshot.selected_unit_ids if latest.get(uid) is None or latest[uid].inspection_status != "completed"]
         batches = plan_batches([snapshot.unit(uid) for uid in todo], max_units=config.batch_size)
         stopped = False
-        for batch in batches:
-            if inspect_batch(batch):
-                stopped = True
-                break
+        # D69: model calls for the next few batches run in parallel worker threads ("prefetch"); recording,
+        # validation and verification stay on this thread, strictly in folder-walk order, so results and
+        # artifacts are identical to a sequential scan, only sooner.
+        pool = ThreadPoolExecutor(max_workers=config.parallel) if config.parallel > 1 else None
+        futures: dict[int, Future] = {}
+        try:
+            for i, batch in enumerate(batches):
+                if pool is not None:
+                    for j in range(i, min(i + config.parallel, len(batches))):
+                        if j not in futures:
+                            futures[j] = pool.submit(contextvars.copy_context().run, ask, batches[j])
+                if inspect_batch(batch, futures.pop(i, None)):
+                    stopped = True
+                    break
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
         if not stopped:
             manifest.status = "completed"
         else:

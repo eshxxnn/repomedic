@@ -1012,3 +1012,39 @@ start 0.64 s). Two options:
 
 Interview angle: *make the harness own the evidence, not the model; defend against the model rigging the
 language itself; and measure before choosing which overhead to remove.*
+
+## 2026-11-18 — Roadmap step 4: a result cache, parallel calls (measured), and one idea rejected
+
+### The cache (D69)
+**What:** before asking the model, RepoMedic computes a fingerprint (SHA-256) of *everything* that
+determines the answer: the model, the prompt version, the instructions, and the full prompt (the function,
+its doc comment, the neighbours shown, the facts). If that exact fingerprint was answered before, the
+saved answer is reused.
+
+**Why it's safe:** the fingerprint covers all the input. Change one character of the function, or of a
+callee that appears in its prompt, and the fingerprint changes. This is the Merkle-tree idea: a hash that
+covers everything below it, so any change below shows at the top. In the test, editing `f0` re-asked
+exactly two functions: `f0` itself and `caller`, whose prompt shows `f0`.
+
+**Measured:** re-scanning the same 60 real functions took 12 seconds instead of about 6 minutes, with zero
+model calls and the same 21 findings. This pays off whenever most code is unchanged: resumes, eval re-runs,
+scanning a newer release of the same repo.
+
+### Parallel calls: built, measured, switched off by default
+**What:** while RepoMedic processes function N, worker threads are already asking about N+1 and N+2.
+Recording, validation and verification still happen strictly in order, so a parallel run produces exactly
+the same artifacts (a test checks that). Two details: worker threads don't inherit Python's context
+variables, so each task runs in a copy of the caller's context (that's how the usage meter still sees the
+calls), and the meter gained a lock because several threads now report into it.
+
+**Measured:** 3 calls in flight took 6m12s against 5m22s sequential. Each call became about 3x slower, so
+throughput didn't change. The subscription appears to process one account's calls roughly one at a time. So
+`--parallel` is off by default and kept as an option for setups where it helps.
+
+### Rejected: summaries instead of neighbour source (D70)
+Replacing callers' and callees' source with short model-written summaries would cut tokens, but it puts less
+evidence in front of the model (exactly what made batching lose findings), and the summaries would need
+either extra calls or a bottom-up order that conflicts with the owner's folder-walk rule. Not built.
+
+Interview angle: *I built parallelism, measured it, and turned it off because the bottleneck was upstream.
+The win came from not doing work twice: a cache whose key covers every input, so it can't go stale.*
