@@ -46,6 +46,7 @@ import json
 import math
 import re
 import secrets
+import shlex
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -558,11 +559,12 @@ def blind_oracle_check(spec, unit_source: str, provider: Provider, *, header: st
     if header is None:
         header, doc = spec_view(unit_source)
     is_py = flavor == "python"
+    has_call = hasattr(spec.bug, "call")  # Python and structured-runner experiments; universal ones only describe
     prompt = BLIND_USER_TEMPLATE.format(
         header=header, docstring=doc, oracle_quote=spec.oracle_quote or "(none)",
-        setup=(spec.setup or "(none)") if is_py else "(see call description)",
-        call=spec.bug.call if is_py else spec.bug.description,
-        observe_line=(f"observe after call (result = call value): {spec.bug.observe}" if is_py and spec.bug.observe else ""),
+        setup=(spec.setup or "(none)") if has_call else "(see call description)",
+        call=spec.bug.call if has_call else spec.bug.description,
+        observe_line=(f"observe after call (result = call value): {spec.bug.observe}" if has_call and spec.bug.observe else ""),
         value_format="a Python literal (quote strings)" if is_py else "JSON literal text (e.g. true, \"text\", 42, null)",
     )
     rec: dict = {"prompt": prompt, "claimed_expected": spec.bug.expected.model_dump()}
@@ -715,7 +717,10 @@ def run_experiment(spec, unit: CodeUnit, repo_root: Path, project, install_deps:
     """
     from . import environments
 
+    from .runners import HARNESS_DIR, RunnerSpec, runner_for
+
     is_py = unit.language == "python" and unit.kind != "chunk"
+    runner = runner_for(unit) if isinstance(spec, RunnerSpec) else None
     extra: dict[str, list[str]] = {}
     if not is_py:
         from .verify_generic import extra_by_manager
@@ -749,6 +754,27 @@ def run_experiment(spec, unit: CodeUnit, repo_root: Path, project, install_deps:
                     timeout_s=SANDBOX_TIMEOUT_S, workdir=project_dir_in_ws, image=image, writable={ws: "/repo"},
                     env=base_env, tmpfs_mb=256, memory="1g",
                 )
+        elif runner is not None:
+            # D66: RepoMedic's own harness runs the probes; the model only wrote setup/call/observe.
+            target_before = environments.file_hashes(ws, [unit.source_path])
+            runner_spec = {
+                "nonce": nonce, "target": f"/repo/{unit.source_path}",
+                "probes": [
+                    {"name": "control", "setup": spec.setup, "call": spec.control.call, "observe": spec.control.observe},
+                    {"name": "bug", "setup": spec.setup, "call": spec.bug.call, "observe": spec.bug.observe},
+                ],
+            }
+            with tempfile.TemporaryDirectory(prefix="repomedic-verify-") as tmp:
+                tmpd = Path(tmp)
+                shutil.copy(HARNESS_DIR / runner.harness, tmpd / runner.harness)
+                (tmpd / "spec.json").write_text(json.dumps(runner_spec), encoding="utf-8")
+                prelude = "[ -d /deps/proj/node_modules ] && [ ! -e node_modules ] && ln -s /deps/proj/node_modules node_modules; true; "
+                argv = " ".join(shlex.quote(a) for a in runner.argv(f"/rm/{runner.harness}", "/rm/spec.json"))
+                res = sandbox.run_restricted(
+                    {tmpd: "/rm"}, ["sh", "-c", prelude + "exec " + argv], timeout_s=SANDBOX_TIMEOUT_S,
+                    workdir=project_dir_in_ws, image=image, writable={ws: "/repo"}, env=base_env, tmpfs_mb=256, memory="1g",
+                )
+            target_after = environments.file_hashes(ws, [unit.source_path])
         else:
             target_before = environments.file_hashes(ws, [unit.source_path])
             for f in spec.files:
@@ -796,6 +822,7 @@ def verify_finding(
     provider: Provider,
     sandbox_ready: tuple[bool, str],
     install_deps: bool = True,
+    harness: str = "auto",  # "universal" forces the model-written-program verifier even when a structured runner exists
 ) -> VerificationOutcome:
     from . import environments
     from .toolchains import find_project
@@ -805,6 +832,9 @@ def verify_finding(
     is_py = unit.language == "python" and unit.kind != "chunk"
     flavor = "python" if is_py else "json"
     total_info: dict = {"notional_cost_usd": 0.0}
+    from .runners import runner_for
+
+    runner = None if is_py or harness == "universal" else runner_for(unit)
 
     def add_cost(info: dict) -> None:
         total_info.update({k: v for k, v in info.items() if k != "notional_cost_usd"})
@@ -814,7 +844,9 @@ def verify_finding(
         atomic_write_text(evidence_dir / "verdict.json", json.dumps({
             "finding_id": finding.finding_id, "verdict": verdict, "reason": reason, "decided_at": utcnow(),
             "decided_by": "deterministic harness (repomedic.verify.decide)", "prompt_version": PROMPT_VERSION,
-            "harness": "repomedic structured runner" if is_py else "model-written program (lighter tamper checks)",
+            "harness": ("repomedic structured runner" if is_py else
+                        f"repomedic structured runner ({runner.name})" if runner is not None else
+                        "model-written program (lighter tamper checks)"),
             "executed": executed, "blocker": blocker, "blocker_label": BLOCKERS.get(blocker or "", None),
             "oracle_source": finding.oracle_source, "oracle_basis": finding.oracle_basis, **extra,
         }, indent=2, default=str))
@@ -847,6 +879,25 @@ def verify_finding(
         base_user = VERIFY_USER_TEMPLATE.format(context=context_text, **finding.model_dump()) + (
             f"\nThe target module is imported as `{modules[0]}` (the project folder `{project.rel_dir or '.'}` is on sys.path), "
             "so the repository's own modules can be imported the same way the project imports them.\n")
+    elif runner is not None:
+        from .runners import RUNNER_SYSTEM_PROMPT, RUNNER_USER_TEMPLATE, RunnerSpec, check_runner_spec, runner_schema
+
+        def validate(raw):
+            try:
+                sp = RunnerSpec.model_validate(raw)
+            except ValidationError as e:
+                return None, [f"malformed experiment: {err['loc']}: {err['msg']}" for err in e.errors()[:8]]
+            return sp, ([] if not sp.testable else check_runner_spec(sp, runner, unit))
+
+        system = RUNNER_SYSTEM_PROMPT.format(code_language=runner.code_language, scope_note=runner.scope_note,
+                                             examples=runner.examples, managers=", ".join(runner.package_managers))
+        schema = runner_schema(runner)
+        base_user = RUNNER_USER_TEMPLATE.format(
+            context=context_text, language=unit.language, kind=unit.kind, qualified_name=unit.qualified_name,
+            source_path=unit.source_path, project_dir=project.rel_dir or "(repository root)", **{
+                k: v for k, v in finding.model_dump().items()
+                if k in ("description", "file_path", "line_number", "code_snippet", "trigger", "expected_behavior",
+                         "predicted_actual_behavior", "oracle_source", "oracle_basis")})
     else:
         from .verify_generic import GENERIC_SYSTEM_PROMPT, GENERIC_USER_TEMPLATE, GenericSpec, check_generic, generic_schema
 

@@ -91,7 +91,7 @@ def run(tmp_path, repo, unit_id, experiments, line=3, blind=None, install_deps=T
     unit = snap.unit(unit_id)
     prov = FakeProvider(responder(experiments, blind))
     out = verify_finding(finding_for(unit, snap, line), unit, read_unit_source(repo, unit), "ctx", repo, tmp_path / "ev", prov,
-                         (True, "test"), install_deps)
+                         (True, "test"), install_deps, harness="universal")  # these tests cover the universal verifier
     verdict = json.loads((tmp_path / "ev" / "verdict.json").read_text())
     return out, verdict, prov
 

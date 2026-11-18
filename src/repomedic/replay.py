@@ -60,9 +60,14 @@ def replay_finding(run_dir: Path, finding_id: str, other_root: Path, out_dir: Pa
     if is_py:
         spec = ProbeSpec.model_validate_json(spec_file.read_text(encoding="utf-8"))
     else:
+        import json as _json
+
+        from .runners import RunnerSpec
         from .verify_generic import GenericSpec
 
-        spec = GenericSpec.model_validate_json(spec_file.read_text(encoding="utf-8"))
+        raw = _json.loads(spec_file.read_text(encoding="utf-8"))
+        # a structured-runner experiment (D66) has setup/call; a universal one has files + run_command
+        spec = GenericSpec.model_validate(raw) if "run_command" in raw else RunnerSpec.model_validate(raw)
 
     other_root = Path(other_root).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

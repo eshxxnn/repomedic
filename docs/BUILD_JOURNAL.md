@@ -959,3 +959,56 @@ explicit economy mode. Step 4 has to cut time without that trade-off: caching an
 
 Interview angle: *I built the optimisation, measured it, and reverted the default when it cost recall.
 Efficiency claims need the same A/B discipline as accuracy claims; "fewer tokens" alone tells you nothing.*
+
+## 2026-11-18 — Roadmap step 3: structured verifiers for more languages
+
+### Why the universal verifier was weaker
+For Python, RepoMedic's own harness runs the experiment: the model only writes *setup* and a *call*, and
+RepoMedic's code records what actually came back. For every other language the model wrote the whole test
+program, including the line that reports the result. That is a weaker guarantee: the program could (by
+mistake or not) print the "buggy" answer without really observing it. Several checks still applied (control
+probe, blind oracle check, file hash), but the reporting itself was in the model's hands.
+
+### What changed (D66)
+Three new harnesses, one per interpreted language family, written by RepoMedic:
+- **Node** (JavaScript and TypeScript, via Node's built-in type stripping),
+- **Ruby**,
+- **PHP**.
+
+Each one loads the real target file, runs the model's setup and call in a *fresh scope per probe* (so the
+control can't leak state into the bug probe), awaits promises, converts the result to JSON, and prints the
+one nonce-tagged line. The model's experiment is now just data: setup, call, observe, expectations.
+
+**Tamper defences, two layers:**
+1. *Static:* a per-language denylist (spawning processes, `eval`, monkeypatching, touching stdout or the
+   nonce). Cheap, but string-matching can be dodged.
+2. *Runtime fingerprint:* before and after every probe, the harness records the identity of every function
+   the target exposes **and of the core built-ins** (`Array.prototype.reduce`, Ruby's `Integer#>`, ...). Why
+   built-ins? A sneaky experiment could make correct code look buggy by rigging the language itself, e.g.
+   redefining `>` for integers. The test suite includes exactly that attack, disguised so the static check
+   misses it, and the runtime check catches it.
+
+Compiled languages (Go, Rust, Java, C#, C/C++) still use the universal verifier. Their harness has to
+*generate and compile* a test file in the target's package, which is a different design and the next
+language step. The verdict always says which harness ran, so evidence is never over-claimed.
+
+### A real bug the real run exposed (D67)
+The first real verified run across JS/TS/Ruby/PHP proved 3 of 4 bugs, but only as PROVEN*: the model said
+the expected behavior was "inferred from the function's name". The fixtures *have* a doc comment saying
+"50 or higher passes". The problem: in most languages documentation sits *above* the function, outside the
+lines RepoMedic sends. So for every non-Python language the inspector never saw the docs, the strongest
+evidence there is. Now the comment block above a function is sent with it. Same run after the fix: 4 of 4
+Proven from the documentation, at high confidence.
+
+Lesson: unit tests passed before and after; only a real end-to-end run on realistic input found this.
+
+### Sandbox overhead (D68)
+Measured: about 1.2 s of fixed overhead per experiment run (Docker check 0.35 s, image check 0.18 s, container
+start 0.64 s). Two options:
+- **Cache the readiness checks** (trust a success for 60 s, never cache a failure): saves ~0.5 s per run, costs nothing.
+- **Reuse a warm container** across experiments: saves another ~0.4 s, but experiments would share a writable
+  /tmp and running processes, so one experiment could influence the next. Rejected: isolation is part of what
+  makes a "Proven" label trustworthy.
+
+Interview angle: *make the harness own the evidence, not the model; defend against the model rigging the
+language itself; and measure before choosing which overhead to remove.*

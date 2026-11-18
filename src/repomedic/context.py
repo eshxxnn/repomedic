@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,6 +60,26 @@ def _file_lines(root: Path, rel: str) -> list[str]:
     if not path.is_relative_to(root):
         raise ValueError(f"path escapes root: {rel}")
     return path.read_bytes().decode("utf-8-sig").splitlines()
+
+
+_DOC_LINE = re.compile(r"^\s*(//|/\*|\*|#(?!!)|--|///|\"\"\"|''')")
+
+
+def leading_doc(lines: list[str], unit: CodeUnit, max_lines: int = 40) -> tuple[int, list[str]]:
+    """The comment block directly above a unit (JSDoc, Javadoc, ///, Ruby/shell #, ...).
+
+    In most languages the documentation of a function sits ABOVE it, outside the unit's lines, so
+    without this the inspector would never see the strongest oracle. Python docstrings are inside the
+    function and need nothing extra. Returns (first line number, lines); empty when there is none.
+    """
+    if unit.kind == "chunk" or unit.language == "python":
+        return unit.start_line, []
+    doc: list[str] = []
+    i = unit.start_line - 2
+    while i >= 0 and len(doc) < max_lines and _DOC_LINE.match(lines[i]):
+        doc.insert(0, lines[i])
+        i -= 1
+    return unit.start_line - len(doc), doc
 
 
 def _module_constants(tree: ast.Module, lines: list[str], target_node: ast.AST) -> list[str]:
@@ -129,11 +150,13 @@ def build_bounded_context(
     used = 0
 
     target_src, truncated = _clip(read_unit_source(root, unit), MAX_TARGET_CHARS)
+    doc_start, doc = leading_doc(lines, unit)  # doc comment above the function (non-Python languages)
+    shown = "\n".join(doc + [target_src]) if doc else target_src
     what = "TARGET CODE CHUNK (part of a file with no function-level split)" if unit.kind == "chunk" else "TARGET FUNCTION"
     target = (
         f"### {what}  (inspect this one)\n"
         f"file: {unit.source_path}\nlanguage: {unit.language}\nunit: {unit.qualified_name}  lines {unit.start_line}-{unit.end_line}\n"
-        f"```{fence}\n{_numbered(target_src, unit.start_line)}\n```"
+        f"```{fence}\n{_numbered(shown, doc_start)}\n```"
     )
     sections.append(target)
     used += len(target)
@@ -277,11 +300,14 @@ def build_batch_context(snapshot: Snapshot, repo_root: Path | str, units: list[C
         ref = f"T{i}"
         refs[ref] = u.unit_id
         src, cut = _clip(read_unit_source(root, u), MAX_TARGET_CHARS)
+        doc_start, doc = leading_doc(lines, u)  # doc comment above the function (non-Python languages)
+        if doc:
+            src = "\n".join(doc + [src])
         if cut:
             truncated.append(u.unit_id)
         what = "code chunk (part of a file with no function-level split)" if u.kind == "chunk" else u.kind.replace("_", " ")
         target_blocks.append(f"### TARGET {ref}  (inspect this one)\nunit: {u.qualified_name}  lines {u.start_line}-{u.end_line}  ({what})\n"
-                             f"```{fence}\n{_numbered(src, u.start_line)}\n```")
+                             f"```{fence}\n{_numbered(src, doc_start)}\n```")
 
     header = (f"### FILE {first.source_path}  (language: {first.language})\n"
               f"{len(units)} target(s) to inspect: " + ", ".join(f"{r} = {snapshot.unit(uid).qualified_name}" for r, uid in refs.items()))

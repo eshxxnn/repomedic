@@ -186,6 +186,24 @@ def restricted_run_args(name: str, memory: str = "512m", cpus: str = "1", pids: 
     ]
 
 
+READY_TTL_S = 60.0
+_ready_until: dict[str, float] = {}  # image -> monotonic time until which "Docker up + image present" is trusted
+
+
+def _check_ready(image: str) -> None:
+    """Docker answering and (for the base image) the image present. A SUCCESS is remembered for
+    READY_TTL_S seconds, saving two docker CLI calls (~0.5 s) per experiment; failures are never
+    cached, and a container that can't start still fails on its own, so this can't hide a dead Docker."""
+    if _ready_until.get(image, 0.0) > time.monotonic():
+        return
+    ok, why = docker_available()
+    if not ok:
+        raise SandboxUnavailable(f"Docker unavailable: {why}")
+    if image == IMAGE and not image_present():
+        raise SandboxUnavailable(f"Sandbox image {IMAGE} not built. Run `repomedic doctor --docker-probe`.")
+    _ready_until[image] = time.monotonic() + READY_TTL_S
+
+
 def run_restricted(
     mounts: dict[Path, str], argv: list[str], timeout_s: int = 60, workdir: str = "/work", *,
     image: str = IMAGE, writable: dict[Path, str] | None = None, env: dict[str, str] | None = None,
@@ -196,11 +214,7 @@ def run_restricted(
     mounts: host_path -> container_path, read-only. writable: host_path -> container_path, read-write
     (only ever a disposable copy, never the real repository).
     """
-    ok, why = docker_available()
-    if not ok:
-        raise SandboxUnavailable(f"Docker unavailable: {why}")
-    if image == IMAGE and not image_present():
-        raise SandboxUnavailable(f"Sandbox image {IMAGE} not built. Run `repomedic doctor --docker-probe`.")
+    _check_ready(image)
     name = f"repomedic-{uuid.uuid4().hex[:12]}"
     cmd = [docker_binary(), *restricted_run_args(name, memory=memory, cpus=cpus, pids=pids, tmpfs_mb=tmpfs_mb)]
     for key, value in (env or {}).items():
