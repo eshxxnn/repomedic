@@ -877,3 +877,85 @@ With no meter set (tests, replay), reporting does nothing.
 
 Interview angle: *measure before you optimise, and make the measurement part of the product. "It feels
 slow" can't be acted on; "58% of wall time is unmeasured sandbox work" can.*
+
+## 2026-11-17 — Roadmap step 2: a fact index and whole-class inspection
+
+### The problem
+RepoMedic asked the model about one function at a time. That has two costs:
+1. **Blind spots.** Some bugs only exist *between* functions. In the signalrcore eval, both misses were like
+   that: an attribute that `__init__` never sets (it crashes a different method), and a callback that is
+   stored but never called. Looking at one method, neither is visible.
+2. **Repetition.** Each call re-sent the same imports, class header and neighbouring functions. A class with
+   8 methods sent its shared context 8 times.
+
+### Part 1: the fact index (D64)
+**What:** before inspecting anything, RepoMedic builds a small table for each class: every field, which
+methods set it, which read it, which call it, whether it's declared at class level, and whether it's set
+*during construction*. That means the constructor plus any method the constructor calls, followed
+transitively (if `__init__` calls `_reset()`, fields set there count too).
+
+From that table, three warnings fall out with plain set arithmetic:
+- **used but only set later:** used in `send()`, set only in `connect()`, never during construction, so
+  calling `send()` first may crash;
+- **never set:** used, but assigned nowhere in the class or its known base classes;
+- **stored but never used:** assigned, never read or called anywhere in the whole scanned repo. The repo-wide
+  check uses an *inverted index*: a count of every identifier across all files, built once.
+
+**Why a parser and not the model:** these are exact questions about the whole class. A parser answers them
+in milliseconds without missing a method; a model reading one function can't answer them at all.
+
+**Honest limits:** dynamic code (setattr, `__getattr__`, mixins, framework magic) can defeat any parser. So
+the warnings are switched off when a class uses such magic or inherits from a class outside the repo, the
+prompt calls them "leads to check, not proof", and nothing becomes a finding without the model tying it to
+real behavior. Statically-typed languages (Java, Go, Rust, ...) aren't covered: their fields are usually
+used without `this.`, and their compilers already catch most of these problems.
+
+**Design detail:** `x += 1` is a *read-modify-write*: it reads the old value first. Counting it as a plain
+"set" would hide exactly the "used before set" bug, so it's tracked separately.
+
+### Part 2: whole-class inspection (D65)
+**What:** functions that share a file and a class (or a file's free functions) are inspected together in one
+call, up to 8 functions or 300 lines. Shared context is sent once.
+
+**The rule that keeps it thorough:** every function still gets its own verdict. The output format asks for
+one entry per target (T1, T2, ...), each with a summary of what was checked. If the model skips or garbles a
+target, RepoMedic asks again for just those targets. If it still doesn't answer, that function is marked as an
+error with the reason, never silently treated as fine. If a whole multi-function call fails, each function gets
+its own call, so one problem function can't take its neighbours down with it.
+
+**Why grouping by class:** that's exactly where the cross-method bugs live, and where shared context
+overlaps most. Order is unchanged (still the folder walk), so batching changes *how many functions share a
+call*, never *what* gets inspected.
+
+**Prompt changes (scan-v4):** inspect every target as if it were the only one; look for bugs between targets
+and bugs of omission; check each fact-based lead against the code before reporting it.
+
+**Testing approach:** a test fake model that answers batch prompts directly, to prove the rules: a skipped
+target is asked again, a target that's never answered becomes an error, a failed batch falls back to single
+calls, and usage is counted once per call. The older tests (which reason about one function at a time) keep
+working because the fake provider can split a batch prompt into one prompt per target.
+
+Interview angle: *give the model facts a parser can compute exactly, and spend its attention on judgment.
+And when you batch work for efficiency, make completeness checkable: one required answer per item, re-ask for
+gaps, and never let a gap look like a clean result.*
+
+### Measuring it: the A/B test that changed the default (D65a)
+Before making batching the default, I ran the same 60 real functions both ways:
+
+| | one call per function | batches of up to 8 |
+|---|---|---|
+| model calls | 60 | 25 |
+| time | 5m22s | ~2m52s |
+| input / output tokens | 307k / 23.6k | 157k / 16.1k |
+| findings | **20** | **11** |
+
+Batching halved the cost, but the model reported far fewer bugs. Several of the ones it dropped look real
+(a logger that gains a handler on every call, an auth token written to the debug log, a `start()` that
+hangs forever). A model given eight functions spreads its attention across them; given one, it digs.
+
+So the default went back to one function per call. The fact index stays in every prompt (a single-function
+prompt still gets the class's facts), so the cross-method leads aren't lost. Batching remains as an
+explicit economy mode. Step 4 has to cut time without that trade-off: caching and parallel calls.
+
+Interview angle: *I built the optimisation, measured it, and reverted the default when it cost recall.
+Efficiency claims need the same A/B discipline as accuracy claims; "fewer tokens" alone tells you nothing.*

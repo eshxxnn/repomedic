@@ -250,7 +250,7 @@ def test_units_stopped_by_a_pause_show_as_not_checked_not_failed(tmp_path):
             return ProviderLimitReached("You've hit your 5-hour limit")
         return {"summary": "ok", "hypotheses": []}
 
-    store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs"), provider=FakeProvider(responder))
+    store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs", batch_size=1), provider=FakeProvider(responder))
     v = build_run_view(store)
     status = {u.unit.qualified_name: u.status for u in v.units}
     assert status == {"is_passing": "I", "report_grade": "U", "is_valid_score": "U"}

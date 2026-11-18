@@ -51,5 +51,5 @@ def test_scan_writes_usage_into_the_manifest(tmp_path):
     store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs", max_units=3),
                             provider=FakeProvider(lambda s, u, sc: {"summary": "fine", "hypotheses": []}))
     usage = store.read_manifest().usage
-    assert usage["phases"]["inspection"]["calls"] == 3
+    assert usage["phases"]["inspection"]["calls"] == 3  # default: one call per function
     assert usage["wall_seconds"] >= 0 and "other_seconds" in usage

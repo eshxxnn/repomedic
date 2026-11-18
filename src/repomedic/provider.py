@@ -228,18 +228,36 @@ class FakeProvider:
     name = "fake"
     kind = "fake"
 
-    def __init__(self, responder=None):
+    def __init__(self, responder=None, per_target: bool = True):
+        """``per_target``: for batched scan prompts, call ``responder`` once per target with a single-target
+        prompt and the single-target schema, then assemble the batch answer. This lets simple canned
+        responders reason about one function at a time. Set False to receive the batch prompt as-is."""
         self.responder = responder or (lambda system_prompt, user_prompt, schema: {})
+        self.per_target = per_target
         self.calls = 0
 
     def preflight(self) -> dict[str, Any]:
         return {"loggedIn": True, "authMethod": "fake", "apiProvider": "fake"}
 
-    def call_structured(self, system_prompt: str, user_prompt: str, schema: dict[str, Any]) -> StructuredResult:
+    def _ask(self, system_prompt: str, user_prompt: str, schema: dict[str, Any]):
         self.calls += 1
         out = self.responder(system_prompt, user_prompt, schema)
         if isinstance(out, Exception):
             raise out
+        return out
+
+    def call_structured(self, system_prompt: str, user_prompt: str, schema: dict[str, Any]) -> StructuredResult:
+        if self.per_target and "targets" in schema.get("properties", {}):
+            from .scanner import single_target_schema, split_targets
+
+            shared, blocks = split_targets(user_prompt)
+            entries = []
+            for ref, block in blocks:
+                one = self._ask(system_prompt, shared + "\n\n" + block, single_target_schema())
+                entries.append({"target": ref, **(one if isinstance(one, dict) else {})})
+            out: Any = {"targets": entries}
+        else:
+            out = self._ask(system_prompt, user_prompt, schema)
         result = StructuredResult(output=out, model_info={"provider": self.name, "provider_kind": self.kind, "requested_model": "fake"})
         metrics.record_model_call(result.model_info)
         return result

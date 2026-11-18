@@ -25,7 +25,8 @@ from pydantic import ValidationError
 from . import metrics, sandbox
 from .artifacts import RunStore, derive_counts, utcnow
 from .verify import VerificationOutcome, verify_finding
-from .context import DEFAULT_BUDGET_CHARS, build_bounded_context
+from .context import DEFAULT_BUDGET_CHARS, MAX_BATCH_UNITS, BatchContext, build_batch_context, plan_batches
+from .facts import FactIndex
 from .index import index_repository, read_unit_source
 from .models import Finding, InspectionRecord, RunManifest
 from .remote import fetch_repo, looks_remote
@@ -52,6 +53,7 @@ class ScanConfig:
     context_budget_chars: int = DEFAULT_BUDGET_CHARS
     run_id: str | None = None  # lets the dashboard know the run folder before the scan process starts
     resume_run_id: str | None = None  # continue an aborted/interrupted run instead of starting a new one
+    batch_size: int = 1  # functions of one class/file per model call; 1 = one call per function (default, D65 A/B)
 
 
 @dataclass
@@ -182,6 +184,155 @@ def scan_repository(
         manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(outcome.model_info.get("notional_cost_usd") or 0), 6)
         store.write_findings(findings)
 
+    try:
+        facts_index = FactIndex.build(snapshot, repo_root)
+    except Exception:  # noqa: BLE001 - facts are leads; losing them must never stop a scan
+        facts_index = None
+
+    def ask(units: list) -> tuple[dict | None, BatchContext, object, Exception | None]:
+        """One model call for ``units`` (retried once). Returns (parsed by ref, context, result, error)."""
+        ctx = build_batch_context(snapshot, repo_root, units, facts_index)
+        store.write_context(ctx.context_id, ctx.text)
+        refs = list(ctx.refs)
+        last: Exception | None = None
+        for _try in range(UNIT_RETRIES + 1):  # transient problems get one more try
+            try:
+                result = provider.call_structured(SYSTEM_PROMPT, build_user_prompt(ctx.text, refs), schema)
+                parsed, entry_errors = parse_model_output(result.output, refs)
+                if not parsed and entry_errors:  # nothing usable at all: treat like malformed output
+                    raise next(iter(entry_errors.values()))
+                return parsed, ctx, result, None
+            except (ProviderUnavailable, ProviderLimitReached):
+                raise
+            except (ProviderCallError, ValidationError) as e:
+                last = e
+        return None, ctx, None, last
+
+    def inspect_batch(batch: list) -> bool:
+        """Inspect a batch (one file + container). Every unit ends completed or with a reason. True = stop the run."""
+        nonlocal consecutive_errors
+        started = utcnow()
+        for u in batch:
+            record(InspectionRecord(unit_id=u.unit_id, unit_sha256=u.sha256, snapshot_hash=snapshot.snapshot_hash,
+                                    inspection_status="in_progress", started_at=started))
+        refresh_manifest()
+        for u in batch:
+            emit(ProgressEvent(store.run_id, store.dir, snapshot.selected_unit_ids.index(u.unit_id) + 1, total,
+                               u.unit_id, "in_progress", counts(), f"batch of {len(batch)}" if len(batch) > 1 else ""))
+        recs = {u.unit_id: InspectionRecord(unit_id=u.unit_id, unit_sha256=u.sha256, snapshot_hash=snapshot.snapshot_hash,
+                                            inspection_status="error", started_at=started) for u in batch}
+        sources: dict[str, str] = {}
+        new_by: dict[str, list[Finding]] = {}
+        ctx_for: dict[str, str] = {}
+        errors: dict[str, Exception] = {}
+        ready = []
+        for u in batch:
+            try:
+                src = read_unit_source(repo_root, u)
+                if hashlib.sha256(src.encode("utf-8")).hexdigest() != u.sha256:
+                    raise _InspectionFailure("source changed since indexing; evidence would not match snapshot")
+                sources[u.unit_id] = src
+                ready.append(u)
+            except Exception as e:  # noqa: BLE001
+                errors[u.unit_id] = e
+
+        def accept(parsed: dict, ctx: BatchContext, result) -> None:
+            manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(result.model_info.get("notional_cost_usd") or 0), 6)
+            for ref, uid in ctx.refs.items():
+                insp = parsed.get(ref)
+                if insp is None:
+                    continue
+                unit = snapshot.unit(uid)
+                nf, rejected = validate_hypotheses(insp, unit, sources[uid], snapshot.snapshot_hash)
+                findings.extend(nf)
+                rec = recs[uid]
+                rec.model_info = {**result.model_info, "prompt_version": PROMPT_VERSION,
+                                  "context_included": ctx.included, "context_omitted": ctx.omitted,
+                                  "batch_id": ctx.context_id, "batch_size": len(ctx.refs), "batch_ref": ref}
+                rec.context_ids = [ctx.context_id]
+                rec.inspection_status, rec.error_reason = "completed", None
+                rec.summary = insp.summary
+                rec.hypothesis_ids = [f.finding_id for f in nf]
+                rec.rejected = rejected
+                new_by[uid], ctx_for[uid] = nf, ctx.text
+                errors.pop(uid, None)
+            store.write_findings(findings)
+
+        # Round 1 asks for the whole batch; round 2 asks again only for targets the model skipped or garbled.
+        pending, batch_failed = list(ready), False
+        for _round in range(2):
+            if not pending:
+                break
+            try:
+                parsed, ctx, result, err = ask(pending)
+            except (ProviderUnavailable, ProviderLimitReached):
+                raise
+            except Exception as e:  # noqa: BLE001 - an internal error is per batch, never per run
+                parsed, err = None, e
+            if parsed is None:
+                for u in pending:
+                    errors[u.unit_id] = err
+                batch_failed = len(pending) > 1
+                break
+            accept(parsed, ctx, result)
+            pending = [u for u in pending if recs[u.unit_id].inspection_status != "completed"]
+        for u in pending:
+            errors.setdefault(u.unit_id, _InspectionFailure("the model returned no verdict for this function (asked twice)"))
+
+        # Finalise in order. If a multi-function call failed, each function gets its own call, so one
+        # problematic function (or a transient error) can't sink its neighbours.
+        for u in batch:
+            uid = u.unit_id
+            i = snapshot.selected_unit_ids.index(uid) + 1
+            rec = recs[uid]
+            if rec.inspection_status != "completed" and batch_failed and uid in sources:
+                try:
+                    parsed, ctx, result, err = ask([u])
+                except (ProviderUnavailable, ProviderLimitReached):
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    parsed, err = None, e
+                if parsed is not None and parsed:
+                    accept(parsed, ctx, result)
+                else:
+                    errors[uid] = err or _InspectionFailure("the model returned no verdict for this function")
+            if rec.inspection_status == "completed":
+                consecutive_errors = 0
+                error_signatures.clear()
+            else:
+                e = errors.get(uid)
+                if isinstance(e, ProviderCallError):
+                    rec.error_reason = f"provider: {e}"
+                    consecutive_errors += 1
+                    error_signatures.append(_signature(str(e)))
+                elif isinstance(e, ValidationError):  # malformed twice: unit-specific, never stops the run
+                    rec.error_reason = f"malformed model output (after retry): {e.error_count()} schema errors"
+                elif isinstance(e, _InspectionFailure):
+                    rec.error_reason = str(e)
+                else:
+                    rec.error_reason = f"internal error: {type(e).__name__}: {e}"
+            rec.finished_at = utcnow()
+            record(rec)  # the inspection is final BEFORE verification, so a later stop never re-inspects it
+            refresh_manifest()
+            emit(ProgressEvent(store.run_id, store.dir, i, total, uid, rec.inspection_status, counts(), rec.error_reason or ""))
+
+            if verify and rec.inspection_status == "completed":
+                for f in new_by.get(uid, []):
+                    verify_one(i, f, u, sources[uid], ctx_for[uid])
+                refresh_manifest()
+
+            if rec.inspection_status != "completed" and consecutive_errors >= HEALTH_CHECK_AFTER \
+                    and consecutive_errors == len(error_signatures):
+                provider.preflight()  # free check (no model call): raises ProviderUnavailable if auth/CLI is broken
+                recent = error_signatures[-MAX_CONSECUTIVE_ERRORS:]
+                if len(recent) >= MAX_CONSECUTIVE_ERRORS and len(set(recent)) == 1:
+                    manifest.status = "aborted"
+                    manifest.status_detail = (f"the model provider failed the same way on {len(recent)} different functions in a row "
+                                              f"({rec.error_reason}); this looks system-wide, not specific to your code. "
+                                              f"Resume later with: repomedic scan --resume {store.run_id}")
+                    return True
+        return False
+
     meter_token = metrics.activate(meter)
     try:
         # Resumed runs first finish verifications that were cut off (e.g. by a usage limit).
@@ -196,90 +347,16 @@ def scan_repository(
                 verify_one(snapshot.selected_unit_ids.index(f.unit_id) + 1, f, unit, read_unit_source(repo_root, unit), ctx_text)
 
         todo = [uid for uid in snapshot.selected_unit_ids if latest.get(uid) is None or latest[uid].inspection_status != "completed"]
-        for unit_id in todo:
-            i = snapshot.selected_unit_ids.index(unit_id) + 1
-            unit = snapshot.unit(unit_id)
-            started = utcnow()
-            record(InspectionRecord(
-                unit_id=unit_id, unit_sha256=unit.sha256, snapshot_hash=snapshot.snapshot_hash,
-                inspection_status="in_progress", started_at=started,
-            ))
-            refresh_manifest()
-            emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, "in_progress", counts()))
-
-            rec = InspectionRecord(
-                unit_id=unit_id, unit_sha256=unit.sha256, snapshot_hash=snapshot.snapshot_hash,
-                inspection_status="error", started_at=started,
-            )
-            new_findings: list[Finding] = []
-            source = ctx_text = ""
-            try:
-                source = read_unit_source(repo_root, unit)
-                if hashlib.sha256(source.encode("utf-8")).hexdigest() != unit.sha256:
-                    raise _InspectionFailure("source changed since indexing; evidence would not match snapshot")
-                ctx = build_bounded_context(snapshot, repo_root, unit, budget_chars=config.context_budget_chars)
-                ctx_text = ctx.text
-                store.write_context(ctx.context_id, ctx.text)
-                rec.context_ids = [ctx.context_id]
-                last_exc: Exception | None = None
-                for _try in range(UNIT_RETRIES + 1):  # transient/unit-specific problems get one more try
-                    try:
-                        result = provider.call_structured(SYSTEM_PROMPT, build_user_prompt(ctx.text), schema)
-                        parsed = parse_model_output(result.output)
-                        last_exc = None
-                        break
-                    except (ProviderUnavailable, ProviderLimitReached):
-                        raise
-                    except (ProviderCallError, ValidationError) as e:
-                        last_exc = e
-                if last_exc is not None:
-                    raise last_exc
-                rec.model_info = {**result.model_info, "prompt_version": PROMPT_VERSION,
-                                  "context_included": ctx.included, "context_omitted": ctx.omitted}
-                new_findings, rejected = validate_hypotheses(parsed, unit, source, snapshot.snapshot_hash)
-                findings.extend(new_findings)
-                store.write_findings(findings)
-                manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(result.model_info.get("notional_cost_usd") or 0), 6)
-                rec.inspection_status = "completed"
-                rec.summary = parsed.summary
-                rec.hypothesis_ids = [f.finding_id for f in new_findings]
-                rec.rejected = rejected
-                consecutive_errors = 0
-            except (ProviderUnavailable, ProviderLimitReached):
-                raise
-            except ProviderCallError as e:
-                rec.error_reason = f"provider: {e}"
-                consecutive_errors += 1
-                error_signatures.append(_signature(str(e)))
-            except ValidationError as e:  # this unit's output was malformed twice: unit-specific, never stops the run
-                rec.error_reason = f"malformed model output (after retry): {e.error_count()} schema errors"
-            except _InspectionFailure as e:
-                rec.error_reason = str(e)
-            except Exception as e:  # never let one unit kill the run silently
-                rec.error_reason = f"internal error: {type(e).__name__}: {e}"
-            rec.finished_at = utcnow()
-            record(rec)  # the inspection is final BEFORE verification, so a later stop never re-inspects it
-            refresh_manifest()
-            emit(ProgressEvent(store.run_id, store.dir, i, total, unit_id, rec.inspection_status, counts(), rec.error_reason or ""))
-
-            if verify and rec.inspection_status == "completed":
-                for f in new_findings:
-                    verify_one(i, f, unit, source, ctx_text)
-                refresh_manifest()
-
-            if rec.inspection_status == "completed":
-                error_signatures.clear()
-            elif consecutive_errors >= HEALTH_CHECK_AFTER and consecutive_errors == len(error_signatures):
-                provider.preflight()  # free check (no model call): raises ProviderUnavailable if auth/CLI is broken
-                recent = error_signatures[-MAX_CONSECUTIVE_ERRORS:]
-                if len(recent) >= MAX_CONSECUTIVE_ERRORS and len(set(recent)) == 1:
-                    manifest.status = "aborted"
-                    manifest.status_detail = (f"the model provider failed the same way on {len(recent)} different functions in a row "
-                                              f"({rec.error_reason}); this looks system-wide, not specific to your code. "
-                                              f"Resume later with: repomedic scan --resume {store.run_id}")
-                    break
-        else:
+        batches = plan_batches([snapshot.unit(uid) for uid in todo], max_units=config.batch_size)
+        stopped = False
+        for batch in batches:
+            if inspect_batch(batch):
+                stopped = True
+                break
+        if not stopped:
             manifest.status = "completed"
+        else:
+            _close_dangling(snapshot, latest, record, "stopped: the scan was aborted before this function was checked")
     except ProviderLimitReached as e:
         manifest.status = "aborted"
         manifest.status_detail = f"Claude usage limit reached ({e}). Nothing was lost: resume later with `repomedic scan --resume {store.run_id}`."

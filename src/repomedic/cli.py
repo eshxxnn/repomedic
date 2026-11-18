@@ -144,6 +144,7 @@ def scan(
     verify: bool = typer.Option(False, help="Attempt to reproduce each finding in the restricted Docker sandbox (runs target code in a container)."),
     install_deps: bool = typer.Option(True, help="With --verify: install the project's dependencies into a cached sandbox image (network is used during the install only, never while experiments run)."),
     run_id: str | None = typer.Option(None, hidden=True, help="Pre-assigned run id (used by the dashboard)."),
+    batch_size: int = typer.Option(1, "--batch-size", min=1, max=20, help="Economy mode: inspect up to N functions of one class/file per model call (default 1 = one call per function, the most thorough). Batching roughly halves tokens and time but found fewer bugs in our A/B test."),
 ) -> None:
     """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
     from .engine import ResumeError, SandboxNotReady, ScanConfig, scan_repository
@@ -159,21 +160,21 @@ def scan(
 
     def on_progress(ev) -> None:
         if ev.phase == "in_progress":
-            typer.echo(f"[{ev.index}/{ev.total}] {ev.unit_id} ...", nl=False)
+            typer.echo(f"[{ev.index}/{ev.total}] {ev.unit_id} ..." + (f"  ({ev.message})" if ev.message else ""))
         elif ev.phase == "preparing":
             typer.echo(ev.message)
         elif ev.phase == "fetching":
             typer.echo(f"Fetching {ev.message} (shallow clone into the local cache)...")
         elif ev.phase == "verifying":
-            typer.echo(f" verifying {ev.message} ...", nl=False)
+            typer.echo(f"      verifying {ev.message} ...")
         elif ev.phase in ("completed", "error"):
             c = ev.counts
             tail = f" ERROR: {ev.message}" if ev.phase == "error" else ""
-            typer.echo(f" {ev.phase}  (findings so far: {c.get('findings_total', 0)}){tail}")
+            typer.echo(f"   {ev.unit_id}: {ev.phase}  (findings so far: {c.get('findings_total', 0)}){tail}")
 
     try:
         store = scan_repository(
-            ScanConfig(repo_path=repo or "", resume_run_id=resume, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id, install_deps=install_deps),
+            ScanConfig(repo_path=repo or "", resume_run_id=resume, runs_dir=runs_dir, max_units=max_units, include_tests=include_tests, model=model, verify=verify, run_id=run_id, install_deps=install_deps, batch_size=batch_size),
             progress_callback=on_progress,
             provider=provider,
         )

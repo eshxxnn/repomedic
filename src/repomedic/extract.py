@@ -289,3 +289,26 @@ def extract_chunks(text: str) -> list[RawUnit]:
                                  start_line=start + 1, def_line=start + 1, end_line=last))
         start = end
     return units
+
+
+def container_spans(src: bytes, lang: str) -> dict[str, tuple[int, int]]:
+    """{container qualified name (as used in CodeUnit.class_name): (start_line, end_line)}, 1-based."""
+    spec = TS_SPECS.get(lang)
+    if spec is None or not spec.containers:
+        return {}
+    root = get_parser(lang).parse(src).root_node
+    spans: dict[str, tuple[int, int]] = {}
+
+    def visit(node, names: list[str]):
+        for child in node.children:
+            if child.type in spec.functions:
+                continue
+            if child.type in spec.containers:
+                full = names + [_container_name(child, src) or child.type]
+                spans.setdefault(".".join(full), (child.start_point[0] + 1, child.end_point[0] + 1))
+                visit(child, full)
+                continue
+            visit(child, names)
+
+    visit(root, [])
+    return spans

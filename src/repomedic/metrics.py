@@ -159,7 +159,12 @@ def estimate_from_records(inspection_infos: list[dict], started_at: str | None, 
     from datetime import datetime
 
     m = Meter()
+    seen_batches: set[str] = set()
     for info in inspection_infos:
+        if info.get("batch_id"):  # one call shared by several functions: count it once
+            if info["batch_id"] in seen_batches:
+                continue
+            seen_batches.add(info["batch_id"])
         m.add("inspection", seconds=info.get("duration_s") or 0.0, input_tokens=info.get("input_tokens") or 0,
               output_tokens=info.get("output_tokens") or 0, notional_cost_usd=info.get("notional_cost_usd") or 0.0)
     if started_at and finished_at:

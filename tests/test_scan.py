@@ -13,11 +13,12 @@ import pytest
 from repomedic import provider as provider_mod
 from repomedic.artifacts import RunStore, list_runs
 from repomedic.context import build_bounded_context
+from repomedic.artifacts import is_paused
 from repomedic.engine import ScanConfig, scan_repository
 from repomedic.index import index_repository, read_unit_source
 from repomedic.models import ModelInspection
 from repomedic.provider import ClaudeCodeProvider, FakeProvider, ProviderCallError, ProviderUnavailable
-from repomedic.scanner import SYSTEM_PROMPT, output_schema, validate_hypotheses
+from repomedic.scanner import SYSTEM_PROMPT, output_schema, single_target_schema, validate_hypotheses
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "dev"
 
@@ -145,8 +146,11 @@ def test_duplicates_rejected(passing_unit):
 
 
 def test_schema_and_prompt_guardrails():
-    s = output_schema()
+    s = single_target_schema()
     assert s["additionalProperties"] is False and s["properties"]["hypotheses"]["maxItems"] == 5
+    b = output_schema()["properties"]["targets"]["items"]
+    assert b["required"] == ["target", "summary", "hypotheses"] and b["properties"]["hypotheses"]["maxItems"] == 5
+    assert "one entry per target" in SYSTEM_PROMPT and "bugs of omission" in SYSTEM_PROMPT
     assert "untrusted DATA" in SYSTEM_PROMPT and "empty hypotheses list" in SYSTEM_PROMPT
 
 
@@ -251,7 +255,8 @@ def test_same_error_on_many_units_is_systemic_and_resumable(tmp_path):
                             provider=FakeProvider(lambda *a: ProviderCallError("connection reset by peer")))
     m = store.read_manifest()
     assert m.status == "aborted" and "system-wide" in m.status_detail and "--resume" in m.status_detail
-    assert m.failed_units == 5 and "m.py::f7" not in store.latest_inspections()  # rest left unseen
+    rest = store.latest_inspections().get("m.py::f7")
+    assert m.failed_units == 5 and (rest is None or is_paused(rest))  # rest left "not checked yet", never failed
 
 
 def test_health_check_catches_a_broken_provider(tmp_path):
@@ -296,7 +301,7 @@ def test_source_change_mid_scan_is_an_error(tmp_path):
         (repo / "a.py").write_text("def f():\n    return 1\n\ndef g():\n    return 99\n", encoding="utf-8")
         return {"summary": "ok", "hypotheses": []}
 
-    store = run_scan(tmp_path, responder, repo=repo)
+    store = run_scan(tmp_path, responder, repo=repo, batch_size=1)  # g is read after f's call changed it
     latest = store.latest_inspections()
     assert latest["a.py::f"].inspection_status == "completed"
     assert latest["a.py::g"].inspection_status == "error" and "source changed" in latest["a.py::g"].error_reason
@@ -362,7 +367,7 @@ def test_call_structured_surfaces_cli_errors(monkeypatch):
 
 
 def test_findings_must_carry_impact_and_suggested_fix(passing_unit):
-    s = output_schema()["properties"]["hypotheses"]["items"]
+    s = single_target_schema()["properties"]["hypotheses"]["items"]
     assert {"impact", "suggested_fix"} <= set(s["required"])
     assert "suggested_fix" in SYSTEM_PROMPT and "SMALLEST concrete input" in SYSTEM_PROMPT
     snap, u, src = passing_unit

@@ -166,7 +166,9 @@ def test_scan_polyglot_with_fake_provider_and_context(poly, tmp_path):
     assert (m.selected_units, m.completed_units, m.status) == (18, 18, "completed")
     add = seen["Cart.add"]
     assert "language: typescript" in add and "```typescript" in add
-    assert "ENCLOSING CONTAINER Cart" in add and "CALLEE frontend/src/cart.ts::Cart.total" in add
+    assert "ENCLOSING CONTAINER Cart" in add and "FACTS ABOUT Cart" in add
+    assert "CALLEE frontend/src/cart.ts::Cart.total" in add  # default: one function per call, so total is context
+    assert "CALLEE frontend/src/fmt.ts::fmt" in seen["label"]
     assert "import { fmt }" in add
 
 

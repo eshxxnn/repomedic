@@ -57,7 +57,7 @@ def copy_repo(tmp_path) -> Path:
 def test_limit_stops_immediately_and_resume_finishes_without_redoing(tmp_path):
     repo = copy_repo(tmp_path)
     first = Scripted(limit_at=2)
-    store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs"), provider=first)
+    store = scan_repository(ScanConfig(repo_path=repo, runs_dir=tmp_path / "runs", batch_size=1), provider=first)
     m = store.read_manifest()
     assert m.status == "aborted" and "usage limit" in m.status_detail and "--resume" in m.status_detail
     assert first.inspections == ["is_passing", "report_grade"]  # stopped at the first limit, no 3-strike wait
@@ -67,7 +67,7 @@ def test_limit_stops_immediately_and_resume_finishes_without_redoing(tmp_path):
     assert "demo_math/grades.py::is_valid_score" not in latest  # unseen
 
     second = Scripted()
-    store2 = scan_repository(ScanConfig(repo_path="", resume_run_id=store.run_id, runs_dir=tmp_path / "runs"), provider=second)
+    store2 = scan_repository(ScanConfig(repo_path="", resume_run_id=store.run_id, runs_dir=tmp_path / "runs", batch_size=1), provider=second)
     m2 = store2.read_manifest()
     assert store2.run_id == store.run_id and m2.status == "completed" and m2.resumes == 1
     assert second.inspections == ["report_grade", "is_valid_score"]  # completed unit NOT re-inspected
