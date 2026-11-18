@@ -277,7 +277,7 @@ def _class_header_excluding(tree, lines, unit: CodeUnit, target_lines: set[int])
 
 
 def build_batch_context(snapshot: Snapshot, repo_root: Path | str, units: list[CodeUnit], facts=None,
-                        neighbour_budget: int = BATCH_NEIGHBOUR_BUDGET) -> BatchContext:
+                        neighbour_budget: int = BATCH_NEIGHBOUR_BUDGET, patterns=None, clones=None) -> BatchContext:
     """One prompt context for several targets from the same file and container.
 
     Shared material (imports, constants, class header, facts) is sent once; callees and callers
@@ -346,7 +346,14 @@ def build_batch_context(snapshot: Snapshot, repo_root: Path | str, units: list[C
             focus = {u.qualified_name.split(".")[-1].split("@")[0] for u in units}
             add("facts", facts.render(cf, focus), limit=6_000)
 
+    if patterns is not None:
+        add("patterns", patterns.render([u.unit_id for u in units]), limit=3_000)
     pre_end = len(sections)  # shared material goes before the targets, neighbours after
+    if clones is not None:
+        from .clones import render_clone
+
+        for u in units:
+            add(f"clone:{u.unit_id}", render_clone(snapshot, root, u, clones, _numbered), limit=3_500)
     by_id = {u.unit_id: u for u in snapshot.units}
     shown: set[str] = set()
     for ref, uid in refs.items():

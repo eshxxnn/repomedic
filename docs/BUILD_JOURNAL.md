@@ -1048,3 +1048,51 @@ either extra calls or a bottom-up order that conflicts with the owner's folder-w
 
 Interview angle: *I built parallelism, measured it, and turned it off because the bottleneck was upstream.
 The win came from not doing work twice: a cache whose key covers every input, so it can't go stale.*
+
+## 2026-11-18 — Roadmap step 5: learning the repo's own rules, and finding copies
+
+### Majority rules (D71)
+**The idea** (from research by Engler et al., "Bugs as Deviant Behavior"): a codebase teaches you its own
+rules. If 9 of 10 places that call `find_user()` check the result for `None`, the 10th probably should too.
+No single function looks wrong; the bug is the *difference from the majority*. A model reading one function
+can't see the other nine. A whole-repo pass can, in milliseconds.
+
+**Two rule families:**
+- *Result checking* (Python, precise via the syntax tree): for every `v = f(...)`, is `v` tested before
+  it's used? Count per function `f`.
+- *Paired calls* (any language): complementary operations, e.g. `acquire`/`release`, `open`/`close`,
+  `subscribe`/`unsubscribe`, `setInterval`/`clearInterval`. Count how many functions that do the first
+  also do the second.
+
+**The numbers that make it a rule:** at least 3 examples (*support*) and at least 75% agreement
+(*confidence*). These are the two standard measures of association-rule mining. Below that, there's no
+convention to deviate from. The lead keeps its evidence: "3 of 4 call sites check it first".
+
+### Near-copies (D72)
+**Why:** copy-pasted code carries copy-pasted bugs, and copies drift: a fix lands in one copy, not the other.
+
+**How, step by step, for any language:**
+1. *Normalise:* every identifier becomes `ID`, every literal `LIT`. A renamed copy now looks identical.
+2. *Shingle:* take every run of 4 consecutive tokens. Similar code shares most of these runs.
+3. *Similarity:* Jaccard = shared runs / all runs (1.0 = identical, 0 = nothing in common).
+4. *MinHash:* compressing each function's runs into 64 numbers in a special way makes "share of equal
+   numbers" an estimate of the Jaccard similarity, so functions are compared by 64 numbers instead of whole sets.
+5. *LSH (locality-sensitive hashing):* group the 64 numbers into 16 bands of 4; only functions with an
+   identical band become candidates. That avoids comparing every pair (n² gets slow on big repos) while
+   still catching about 99% of pairs at 0.7 similarity.
+6. *Confirm* with the exact Jaccard, threshold 0.7.
+
+**Tuning from a test, not a guess:** the first threshold (0.8 with 5-token runs) missed the exact case this
+is for: a copy whose `None` check was deleted scored 0.71. Measured: 4-token runs give that copy 0.75 and
+unrelated code 0.07, so 0.7 separates them cleanly.
+
+**How it's used:** the closest copy is shown next to the target with "copies drift: compare them", and every
+finding lists the copies that may share the bug. On the real repo it paired, for example, the async
+connection's `send()` with `invoke()` (86% similar), the shape of a bug found earlier.
+
+**Integrity check:** on the same 60 real functions, 19 findings (20 and 21 in earlier runs), so the extra
+context didn't cost recall. Only functions that gained context were re-asked; the cache served the rest.
+
+Interview angle: *association-rule mining (support and confidence) and MinHash/LSH are decades-old,
+well-understood techniques. Using them to give the model whole-repo evidence it can't otherwise see is
+where they add value on top of "just ask the AI".*

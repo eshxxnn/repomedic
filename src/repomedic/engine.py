@@ -29,7 +29,9 @@ from .artifacts import RunStore, derive_counts, utcnow
 from .verify import VerificationOutcome, verify_finding
 from .context import DEFAULT_BUDGET_CHARS, MAX_BATCH_UNITS, BatchContext, build_batch_context, plan_batches
 from .cache import InspectionCache
+from .clones import build_clones
 from .facts import FactIndex
+from .patterns import build_patterns
 from .index import index_repository, read_unit_source
 from .models import Finding, InspectionRecord, RunManifest
 from .remote import fetch_repo, looks_remote
@@ -193,13 +195,21 @@ def scan_repository(
         facts_index = FactIndex.build(snapshot, repo_root)
     except Exception:  # noqa: BLE001 - facts are leads; losing them must never stop a scan
         facts_index = None
+    try:
+        pattern_index = build_patterns(snapshot, repo_root)  # D71: majority rules learned from the repo
+    except Exception:  # noqa: BLE001
+        pattern_index = None
+    try:
+        clone_index = build_clones(snapshot, repo_root)  # D72: near-copies (MinHash + LSH)
+    except Exception:  # noqa: BLE001
+        clone_index = None
 
     cache = (InspectionCache(Path(config.runs_dir) / "_cache" / "inspections")
              if config.use_cache and provider.kind == "real" else None)
 
     def ask(units: list) -> tuple[dict | None, BatchContext, object, Exception | None]:
         """One model call for ``units`` (retried once). Returns (parsed by ref, context, result, error)."""
-        ctx = build_batch_context(snapshot, repo_root, units, facts_index)
+        ctx = build_batch_context(snapshot, repo_root, units, facts_index, patterns=pattern_index, clones=clone_index)
         store.write_context(ctx.context_id, ctx.text)
         refs = list(ctx.refs)
         user = build_user_prompt(ctx.text, refs)
@@ -266,6 +276,11 @@ def scan_repository(
                     continue
                 unit = snapshot.unit(uid)
                 nf, rejected = validate_hypotheses(insp, unit, sources[uid], snapshot.snapshot_hash)
+                copies = clone_index.for_unit(uid) if clone_index is not None else []
+                if copies:
+                    for f in nf:  # copy-pasted code carries copy-pasted bugs
+                        f.validation_notes.append("near-copies that may share this bug: " + ", ".join(
+                            f"{cid} ({int(sim * 100)}% similar)" for cid, sim in copies[:5]))
                 findings.extend(nf)
                 rec = recs[uid]
                 rec.model_info = {**result.model_info, "prompt_version": PROMPT_VERSION,
