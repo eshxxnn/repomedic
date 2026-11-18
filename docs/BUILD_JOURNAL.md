@@ -831,3 +831,49 @@ repomedic-eval/docs/V2_DESIGN.md. Highlights:
 "unsure" shrank the denominator). A flattering eval would steer RepoMedic's development the wrong way.
 
 **State:** 19 eval tests pass. signalrcore was upgraded to v2 (v1 material archived) and is being re-scored.
+
+## 2026-11-17 — Roadmap step 1: Docker auto-start and a usage meter
+
+**Context:** the owner set the direction for the next round of work: stay thorough (never skip functions),
+cut tokens and run time some other way, and treat evals as diagnostics, not targets. Seven steps were agreed;
+this is step 1.
+
+### Docker auto-start (D62)
+**What:** before a verified scan does anything else, RepoMedic checks the Docker engine (`docker info`). If it
+doesn't answer, RepoMedic starts Docker Desktop itself, checks every 3 s for up to 150 s, and builds the
+sandbox image if it's missing. If that fails, the scan stops before spending any tokens, with a message
+that says what to do.
+
+**Why this order matters:** before, a missing Docker only showed up *after* the expensive part: every
+function had been inspected, then every finding came back "inconclusive". Checking first is a general
+rule: **check cheap preconditions before spending expensive resources.**
+
+**Design choices:**
+- *Launch it, don't install or configure it.* RepoMedic only opens an app the user already installed.
+  On Linux the Docker daemon is a system service, and starting it needs root. RepoMedic never asks for root,
+  so on Linux it explains instead of starting anything.
+- *Testable without side effects:* `ensure_docker` takes injectable hooks ("is it up?", "how to launch",
+  "the clock"), so tests simulate a slow start or a timeout in milliseconds and never open a real app.
+  This pattern is called dependency injection.
+
+### Usage meter (D63)
+**What:** every run now records, for each phase, how many calls were made, how long they took, and the tokens
+in, served from cache, and out. The table prints at the end of a scan, from `repomedic usage <run>`, and
+in the dashboard.
+
+**How it works:** the model provider and the sandbox are many function calls away from the engine. Rather
+than pass a "meter" object through every function in between, the engine sets it in a **context variable**,
+a value any code in the same thread can read. The engine also sets a second context variable naming the
+current phase ("inspection" or "verification"), so the provider knows which bucket a model call belongs to.
+With no meter set (tests, replay), reporting does nothing.
+
+**What it already showed:**
+- signalrcore (estimate from old records): inspection was 223 calls, 18 min, about 1.02M input tokens. The other
+  25 min weren't measured at the time; the new meter will split them up.
+- Verification's per-finding records kept only the *last* model call's token counts (only cost was added up),
+  so verification tokens were under-reported before. The meter counts every call.
+- On a tiny real run, 43% of inspection input tokens were already cache hits. Claude Code caches the
+  repeated start of each prompt. Step 4 will try to raise that number.
+
+Interview angle: *measure before you optimise, and make the measurement part of the product. "It feels
+slow" can't be acted on; "58% of wall time is unmeasured sandbox work" can.*

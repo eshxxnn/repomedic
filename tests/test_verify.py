@@ -381,22 +381,35 @@ def test_engine_verify_flow_updates_finding_status(tmp_path):
     assert (store.dir / f.verification_dir / "verdict.json").is_file()
 
 
-def test_engine_verify_with_docker_down_marks_inconclusive(tmp_path, monkeypatch):
-    monkeypatch.setattr("repomedic.engine._sandbox_ready", lambda: (False, "Docker unavailable (test)"))
+def test_engine_verify_with_docker_not_ready_stops_before_any_model_call(tmp_path, monkeypatch):
+    from repomedic.engine import SandboxNotReady
+
+    monkeypatch.setattr("repomedic.engine._sandbox_ready", lambda on_status=None: (False, "Docker unavailable (test)"))
 
     def responder(system_prompt, user_prompt, schema):
-        if "hypotheses" in schema.get("properties", {}) and "unit: is_passing" in user_prompt:
-            return {"summary": "b", "hypotheses": [{
-                "line_number": 6, "code_snippet": "return score > 50", "category": "boundary_condition", "title": "x",
-                "trigger": "50", "expected_behavior": "True", "predicted_actual_behavior": "False",
-                "oracle_basis": "doc", "oracle_source": "docstring", "confidence": "high"}]}
-        if "hypotheses" in schema.get("properties", {}):
-            return {"summary": "fine", "hypotheses": []}
-        raise ProviderCallError("verification model must not be called when sandbox is down")
+        raise AssertionError("no model call may happen when the sandbox can't be prepared")
 
-    store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs", verify=True), provider=FakeProvider(responder))
-    f = store.read_findings()[0]
-    assert f.status == "inconclusive" and any("sandbox unavailable" in n for n in f.validation_notes)
+    with pytest.raises(SandboxNotReady, match="Docker unavailable"):
+        scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs", verify=True), provider=FakeProvider(responder))
+    assert not (tmp_path / "runs").exists() or not any((tmp_path / "runs").iterdir())
+
+
+def test_verify_finding_fails_closed_when_sandbox_unavailable(tmp_path):
+    """Docker dying mid-run still yields 'inconclusive', never a guess (verify_finding's own guard)."""
+    from repomedic.verify import verify_finding
+
+    snap = index_repository(FIXTURE)
+    unit = snap.unit(next(u for u in snap.selected_unit_ids if u.endswith("is_passing")))
+    f = Finding(finding_id="f-x", unit_id=unit.unit_id, unit_sha256=unit.sha256, snapshot_hash=snap.snapshot_hash,
+                file_path=unit.source_path, line_number=6, code_snippet="return score > 50", category="boundary_condition", description="x",
+                trigger="50", expected_behavior="True", predicted_actual_behavior="False", confidence="high",
+                oracle_basis="doc", oracle_source="docstring")
+
+    def boom(*a, **k):
+        raise AssertionError("no model call when the sandbox is unavailable")
+
+    out = verify_finding(f, unit, "", "", FIXTURE, tmp_path / "v", FakeProvider(boom), (False, "Docker unavailable (test)"), True)
+    assert out.verdict == "inconclusive" and "sandbox unavailable" in out.reason
 
 
 def test_reimporting_same_object_as_target_module_is_allowed(tmp_path):

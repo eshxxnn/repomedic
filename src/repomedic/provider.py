@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import metrics
+
 BILLING_ENV_VARS = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -191,7 +193,7 @@ class ClaudeCodeProvider:
 
         usage = envelope.get("usage") or {}
         models_used = list((envelope.get("modelUsage") or {}).keys())
-        return StructuredResult(
+        result = StructuredResult(
             output=output,
             model_info={
                 "provider": self.name,
@@ -203,10 +205,14 @@ class ClaudeCodeProvider:
                 "input_tokens": (usage.get("input_tokens") or 0)
                 + (usage.get("cache_creation_input_tokens") or 0)
                 + (usage.get("cache_read_input_tokens") or 0),
+                "cache_read_tokens": usage.get("cache_read_input_tokens") or 0,
+                "cache_write_tokens": usage.get("cache_creation_input_tokens") or 0,
                 "output_tokens": usage.get("output_tokens"),
                 "notional_cost_usd": envelope.get("total_cost_usd"),  # list-price estimate, NOT billed
             },
         )
+        metrics.record_model_call(result.model_info)
+        return result
 
 
 # --------------------------------------------------------------------------- Fake (mechanics only)
@@ -234,4 +240,6 @@ class FakeProvider:
         out = self.responder(system_prompt, user_prompt, schema)
         if isinstance(out, Exception):
             raise out
-        return StructuredResult(output=out, model_info={"provider": self.name, "provider_kind": self.kind, "requested_model": "fake"})
+        result = StructuredResult(output=out, model_info={"provider": self.name, "provider_kind": self.kind, "requested_model": "fake"})
+        metrics.record_model_call(result.model_info)
+        return result

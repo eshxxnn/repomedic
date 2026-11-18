@@ -11,7 +11,7 @@ from pathlib import Path
 
 import typer
 
-from . import sandbox
+from . import metrics, sandbox
 from .index import IndexError_, index_repository
 from .provider import ClaudeCodeProvider, ProviderCallError, ProviderUnavailable
 from .artifacts import RunStore
@@ -68,7 +68,7 @@ def doctor(
             _fail("model smoke", str(e))
             healthy = False
 
-    ok, info = sandbox.docker_available()
+    ok, info = sandbox.ensure_docker(on_status=lambda msg: typer.echo(f"  ...... {msg}"))  # starts Docker Desktop if needed
     (_ok if ok else _fail)("docker daemon", info)
     if ok:
         present = sandbox.image_present()
@@ -84,7 +84,7 @@ def doctor(
             (_ok if passed else _fail)("sandbox isolation", json.dumps(detail))
             healthy &= passed
     else:
-        typer.echo("         verification will be recorded as 'inconclusive' until Docker is running (fail closed)")
+        typer.echo("         `scan --verify` will not start until Docker is running")
 
     typer.echo("Healthy." if healthy else "Problems found (see FAIL lines).")
     raise typer.Exit(0 if healthy else 1)
@@ -146,7 +146,7 @@ def scan(
     run_id: str | None = typer.Option(None, hidden=True, help="Pre-assigned run id (used by the dashboard)."),
 ) -> None:
     """Run one on-demand scan. Selected code is sent to Claude via your subscription. Only scan code you're allowed to share."""
-    from .engine import ResumeError, ScanConfig, scan_repository
+    from .engine import ResumeError, SandboxNotReady, ScanConfig, scan_repository
     from .provider import FakeProvider
 
     if not repo and not resume:
@@ -160,6 +160,8 @@ def scan(
     def on_progress(ev) -> None:
         if ev.phase == "in_progress":
             typer.echo(f"[{ev.index}/{ev.total}] {ev.unit_id} ...", nl=False)
+        elif ev.phase == "preparing":
+            typer.echo(ev.message)
         elif ev.phase == "fetching":
             typer.echo(f"Fetching {ev.message} (shallow clone into the local cache)...")
         elif ev.phase == "verifying":
@@ -175,7 +177,7 @@ def scan(
             progress_callback=on_progress,
             provider=provider,
         )
-    except (ProviderUnavailable, IndexError_, RemoteError, ResumeError) as e:
+    except (ProviderUnavailable, IndexError_, RemoteError, ResumeError, SandboxNotReady) as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(2)
 
@@ -186,6 +188,9 @@ def scan(
     typer.echo(f"Coverage   : {m.completed_units}/{m.selected_units} inspected, {m.failed_units} failed, {m.eligible_units} eligible")
     typer.echo(f"Findings   : {m.findings_total} {m.findings_by_status}  (rejected hypotheses: {m.rejected_hypotheses})")
     typer.echo(f"Notional $ : {m.notional_cost_usd:.4f} (list-price estimate; subscription usage is not billed per call)")
+    typer.echo("Where the time and tokens went:")
+    for line in metrics.format_report(m.usage):
+        typer.echo("  " + line)
     for f in store.read_findings():
         typer.echo(f"  - [{f.status}] {f.file_path}:{f.line_number} {f.description}  ({f.confidence})")
         if f.suggested_fix:
@@ -269,6 +274,27 @@ def replay(
         typer.echo(json.dumps(records, indent=2, default=str))
     elif not ids:
         typer.echo("No executed findings to replay.")
+
+
+@app.command()
+def usage(
+    run: str = typer.Argument(..., help="Run id (inside --runs-dir) or a path to a run folder."),
+    runs_dir: Path = typer.Option(Path("runs"), help="Where run artifacts are written."),
+) -> None:
+    """Show where a run's time and tokens went, phase by phase."""
+    run_dir = Path(run) if Path(run).is_dir() else runs_dir / run
+    store = RunStore(run_dir)
+    if not store.manifest_path.is_file():
+        typer.echo(f"error: no run at {run_dir}", err=True)
+        raise typer.Exit(2)
+    m = store.read_manifest()
+    data = m.usage or metrics.estimate_from_records(
+        [r.model_info for r in store.latest_inspections().values() if r.inspection_status == "completed"],
+        m.started_at, m.finished_at)
+    typer.echo(f"Run {m.run_id} [{m.status}]  {m.completed_units}/{m.selected_units} functions inspected, "
+               f"{m.findings_total} findings")
+    for line in metrics.format_report(data):
+        typer.echo("  " + line)
 
 
 @app.command()

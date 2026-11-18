@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import sandbox
+from . import metrics, sandbox
 from .toolchains import Project, install_script
 
 BUILD_TIMEOUT_S = 1800
@@ -40,7 +40,8 @@ def _image_exists(tag: str) -> bool:
 def ensure_base(image: str) -> None:
     if _image_exists(image):
         return
-    proc = subprocess.run([sandbox.docker_binary(), "pull", "-q", image], capture_output=True, text=True, timeout=BUILD_TIMEOUT_S)
+    with metrics.timed("dependency_setup"):
+        proc = subprocess.run([sandbox.docker_binary(), "pull", "-q", image], capture_output=True, text=True, timeout=BUILD_TIMEOUT_S)
     if proc.returncode != 0:
         raise EnvironmentError_(f"could not pull sandbox base image {image}", proc.stderr[-1500:])
 
@@ -78,8 +79,9 @@ def ensure_environment(project: Project, install_deps: bool, extra: dict[str, li
             encoding="utf-8", newline="\n",
         )
         try:
-            proc = subprocess.run([sandbox.docker_binary(), "build", "-q", "-t", tag, str(ctx)],
-                                  capture_output=True, text=True, timeout=BUILD_TIMEOUT_S)
+            with metrics.timed("dependency_setup"):
+                proc = subprocess.run([sandbox.docker_binary(), "build", "-q", "-t", tag, str(ctx)],
+                                      capture_output=True, text=True, timeout=BUILD_TIMEOUT_S)
         except subprocess.TimeoutExpired as e:
             raise EnvironmentError_(f"dependency install timed out after {BUILD_TIMEOUT_S}s") from e
     if proc.returncode != 0:
@@ -101,7 +103,8 @@ def make_workspace(repo_root: Path) -> Path:
                 out.add(n)
         return out
 
-    shutil.copytree(repo_root, dest / "repo", ignore=ignore, symlinks=False, dirs_exist_ok=False)
+    with metrics.timed("workspace"):
+        shutil.copytree(repo_root, dest / "repo", ignore=ignore, symlinks=False, dirs_exist_ok=False)
     return dest / "repo"
 
 

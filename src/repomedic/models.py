@@ -213,5 +213,6 @@ class RunManifest(BaseModel):
     verify_enabled: bool = False
     install_deps: bool = True
     resumes: int = 0  # how many times this run was resumed (e.g. after a usage limit)
+    usage: dict = Field(default_factory=dict)  # time and tokens per phase (metrics.Meter.to_dict), D63
     started_at: str
     finished_at: str | None = None

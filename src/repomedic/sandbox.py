@@ -21,12 +21,18 @@ These are practical MVP controls, not a guarantee against a determined container
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
+
+from . import metrics
 
 IMAGE = "repomedic-sandbox:0.1"
 DOCKERFILE_DIR = Path(__file__).resolve().parents[2] / "docker"
@@ -64,6 +70,92 @@ def docker_available() -> tuple[bool, str]:
     if proc.returncode != 0:
         return False, (proc.stderr or proc.stdout).strip()[:300]
     return True, proc.stdout.strip()
+
+
+def docker_desktop_launch_command() -> list[str] | None:
+    """How to start Docker Desktop on this machine, or None if we don't know how (e.g. Linux daemon, not installed)."""
+    if sys.platform == "win32":
+        roots = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramW6432", ""),
+                 os.environ.get("LOCALAPPDATA", "")]
+        for root in filter(None, roots):
+            for rel in (r"Docker\Docker\Docker Desktop.exe", r"Programs\Docker\Docker\Docker Desktop.exe"):
+                exe = Path(root) / rel
+                if exe.is_file():
+                    return [str(exe)]
+        return None
+    if sys.platform == "darwin":
+        if Path("/Applications/Docker.app").exists() or (Path.home() / "Applications/Docker.app").exists():
+            return ["open", "-a", "Docker"]
+        return None
+    return None  # Linux: the daemon is a system service; starting it needs root, which RepoMedic never asks for
+
+
+def _launch_detached(cmd: list[str]) -> None:
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if sys.platform == "win32" else 0
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=flags, start_new_session=sys.platform != "win32", close_fds=True)
+
+
+DOCKER_START_TIMEOUT_S = 150
+
+NOT_READY_ADVICE = "Start Docker Desktop yourself and run the scan again, or scan without verification (no --verify)."
+
+
+def ensure_docker(
+    timeout_s: float = DOCKER_START_TIMEOUT_S,
+    poll_s: float = 3.0,
+    on_status: Callable[[str], None] | None = None,
+    *,
+    available: Callable[[], tuple[bool, str]] | None = None,
+    launch_command: Callable[[], list[str] | None] | None = None,
+    launch: Callable[[list[str]], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
+    """Make sure the Docker engine answers; if it doesn't, start Docker Desktop and wait for it.
+
+    Returns (ok, detail). ``detail`` is the engine version when ok, else a plain-language reason that
+    already says what the user can do. The keyword-only hooks exist so tests never launch real apps.
+    """
+    available = available or docker_available
+    launch_command = launch_command or docker_desktop_launch_command
+    launch = launch or _launch_detached
+    say = on_status or (lambda msg: None)
+
+    ok, info = available()
+    if ok:
+        return True, info
+    cmd = launch_command()
+    if cmd is None:
+        where = "is not installed or not found" if shutil.which("docker") is None else "is not running"
+        return False, f"Docker {where}, and RepoMedic can't start it automatically on this system ({info}). {NOT_READY_ADVICE}"
+    say("Docker isn't running: starting Docker Desktop (this can take a minute or two)...")
+    try:
+        launch(cmd)
+    except OSError as e:
+        return False, f"Docker isn't running and Docker Desktop could not be launched ({e}). {NOT_READY_ADVICE}"
+    deadline = clock() + timeout_s
+    while clock() < deadline:
+        sleep(poll_s)
+        ok, info = available()
+        if ok:
+            say(f"Docker is ready ({info}).")
+            return True, info
+    return False, (f"Docker Desktop was started but wasn't ready after {int(timeout_s)} seconds (last error: {info}). "
+                   f"{NOT_READY_ADVICE}")
+
+
+def ensure_sandbox(on_status: Callable[[str], None] | None = None, **docker_hooks) -> tuple[bool, str]:
+    """Docker running AND the base sandbox image built. Builds the image once if it's missing."""
+    ok, info = ensure_docker(on_status=on_status, **docker_hooks)
+    if not ok:
+        return ok, info
+    if not image_present():
+        (on_status or (lambda m: None))(f"Building the sandbox image {IMAGE} (first time only, a few minutes)...")
+        built, log = build_image()
+        if not built:
+            return False, f"Docker is running but the sandbox image {IMAGE} failed to build: {log[-300:]}"
+    return True, info
 
 
 def image_present() -> bool:
@@ -119,11 +211,14 @@ def run_restricted(
         cmd += ["--mount", f"type=bind,src={Path(host).resolve()},dst={target}"]
     cmd += ["--workdir", workdir, image, *argv]
     limits = {"timeout_s": timeout_s, "memory": memory, "cpus": cpus, "pids": pids, "tmpfs_mb": tmpfs_mb, "image": image}
+    t0 = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s)
+        metrics.record_seconds("sandbox", time.monotonic() - t0)
         return SandboxResult(cmd, proc.returncode, proc.stdout, proc.stderr, False, limits)
     except subprocess.TimeoutExpired as e:
         subprocess.run([docker_binary(), "kill", name], capture_output=True)
+        metrics.record_seconds("sandbox", time.monotonic() - t0)
         out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return SandboxResult(cmd, None, out, err, True, limits)

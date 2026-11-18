@@ -22,7 +22,7 @@ from typing import Callable
 
 from pydantic import ValidationError
 
-from . import sandbox
+from . import metrics, sandbox
 from .artifacts import RunStore, derive_counts, utcnow
 from .verify import VerificationOutcome, verify_finding
 from .context import DEFAULT_BUDGET_CHARS, build_bounded_context
@@ -82,7 +82,13 @@ def scan_repository(
     provider.preflight()  # raises ProviderUnavailable: never falls back to a paid path
 
     verify = old.verify_enabled if old else config.verify
-    sandbox_ready = _sandbox_ready() if verify else (False, "verification not requested")
+    if verify:  # before any model call or run folder: a verified scan needs a working sandbox
+        sandbox_ready = _sandbox_ready(
+            lambda msg: emit(ProgressEvent("", Path(config.runs_dir), 0, 0, "", "preparing", {}, msg)))
+        if not sandbox_ready[0]:
+            raise SandboxNotReady(sandbox_ready[1])
+    else:
+        sandbox_ready = (False, "verification not requested")
 
     if old is None:
         # ------------------------------------------------------------ new run
@@ -141,9 +147,14 @@ def scan_repository(
     def counts() -> dict:
         return derive_counts(snapshot.selected_unit_ids, latest, findings)
 
+    meter = metrics.Meter.from_dict(manifest.usage)  # a resumed run keeps adding to its totals
+    meter.start()
+
     def refresh_manifest() -> None:
         for k, v in counts().items():
             setattr(manifest, k, v)
+        meter.checkpoint()
+        manifest.usage = meter.to_dict()
         store.write_manifest(manifest)
 
     def record(rec: InspectionRecord) -> None:
@@ -152,6 +163,10 @@ def scan_repository(
 
     def verify_one(i: int, f: Finding, unit, source: str, ctx_text: str) -> None:
         emit(ProgressEvent(store.run_id, store.dir, i, total, unit.unit_id, "verifying", counts(), f.finding_id))
+        with metrics.phase("verification"):
+            _verify_one(i, f, unit, source, ctx_text)
+
+    def _verify_one(i: int, f: Finding, unit, source: str, ctx_text: str) -> None:
         vdir = store.verification_dir(f.finding_id)
         try:
             outcome = verify_finding(f, unit, source, ctx_text, repo_root, vdir, provider, sandbox_ready, config.install_deps)
@@ -167,6 +182,7 @@ def scan_repository(
         manifest.notional_cost_usd = round(manifest.notional_cost_usd + float(outcome.model_info.get("notional_cost_usd") or 0), 6)
         store.write_findings(findings)
 
+    meter_token = metrics.activate(meter)
     try:
         # Resumed runs first finish verifications that were cut off (e.g. by a usage limit).
         if verify and old is not None:
@@ -281,6 +297,7 @@ def scan_repository(
     finally:
         manifest.finished_at = utcnow()
         refresh_manifest()
+        metrics.deactivate(meter_token)
         emit(ProgressEvent(store.run_id, store.dir, total, total, "", "finished", counts(), manifest.status))
     return store
 
@@ -327,11 +344,13 @@ class _InspectionFailure(RuntimeError):
     pass
 
 
-def _sandbox_ready() -> tuple[bool, str]:
-    ok, info = sandbox.docker_available()
-    if not ok:
-        return False, f"Docker unavailable ({info})"
-    return True, info
+def _sandbox_ready(on_status=None) -> tuple[bool, str]:
+    """Docker running (auto-started if needed) and the sandbox image present."""
+    return sandbox.ensure_sandbox(on_status=on_status)
+
+
+class SandboxNotReady(RuntimeError):
+    """--verify was requested but Docker could not be made ready. Raised before the run starts."""
 
 
 def _close_dangling(snapshot, latest: dict[str, InspectionRecord], record, reason: str = "scan interrupted") -> None:

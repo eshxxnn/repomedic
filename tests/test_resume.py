@@ -91,7 +91,7 @@ def test_resume_unknown_run(tmp_path):
 def test_limit_during_verification_is_resumed(tmp_path, monkeypatch):
     repo = copy_repo(tmp_path)
     calls = {"verify": 0}
-    monkeypatch.setattr("repomedic.engine._sandbox_ready", lambda: (True, "test"))
+    monkeypatch.setattr("repomedic.engine._sandbox_ready", lambda on_status=None: (True, "test"))
 
     def fake_verify(f, unit, source, ctx, root, vdir, prov, ready, install_deps=True):
         calls["verify"] += 1

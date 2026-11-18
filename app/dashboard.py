@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # for heatmap.py
 import treemap  # noqa: E402
 from heatmap import build_figure, legend_items  # noqa: E402
 
+from repomedic import metrics  # noqa: E402
 from repomedic.artifacts import RunStore, is_paused, list_runs  # noqa: E402
 from repomedic.launch import launch_scan  # noqa: E402
 from repomedic.remote import RemoteError, looks_remote, parse_remote  # noqa: E402
@@ -340,6 +341,9 @@ def show_run() -> None:
         f"verify {'on' if m.verify_enabled else 'off'} · findings by status {c['findings_by_status'] or '{}'} · "
         f"rejected hypotheses {c['rejected_hypotheses']}"
     )
+    if m.usage:
+        with st.expander("Where the time and tokens went"):
+            st.code("\n".join(metrics.format_report(m.usage)), language=None)
 
     left, right = st.columns([3, 2], gap="large")
     with left:
