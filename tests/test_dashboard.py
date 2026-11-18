@@ -214,7 +214,11 @@ def test_treemap_layout_clickable_blocks_sized_and_zoomable(tmp_path):
         assert -0.01 <= r["left"] and r["left"] + r["width"] <= 100.01 and r["top"] >= 0 and r["top"] + r["height"] <= treemap.HEIGHT + 0.01
     assert rects["frontend"]["kind"] == "dir" and rects["frontend"]["color"] == CONTAINER_FILL["light"]["dir"]  # neutral containers
     assert rects[v.units[0].unit.unit_id]["selected"] is True
-    assert all(r["label"].split(" ", 1)[0] in "UPISRX" and r["color"] == PALETTE["light"][r["label"][0]] for r in units)
+    status = {uv.unit.unit_id: uv.status for uv in v.units}
+    by_status = treemap.layout(v, "light", treemap.ROOT, color_by="status")
+    assert all(r["color"] == PALETTE["light"][status[r["id"]]] for r in by_status["rects"] if r["kind"] == "unit")
+    # risk mode: no finding anywhere -> neutral "checked" grey, never green (no finding is not a safety claim)
+    assert all(r["color"] == treemap.RISK["light"]["clean"] for r in units if status[r["id"]] == "I")
 
     # area is proportional to lines of code (within one parent the squarify layout preserves ratios)
     cart = {r["id"]: r["width"] * r["height"] for r in units if r["id"].startswith("frontend/src/cart.ts::")}
@@ -255,3 +259,33 @@ def test_units_stopped_by_a_pause_show_as_not_checked_not_failed(tmp_path):
     status = {u.unit.qualified_name: u.status for u in v.units}
     assert status == {"is_passing": "I", "report_grade": "U", "is_valid_score": "U"}
     assert v.counts["failed_units"] == 0 and store.read_manifest().status == "aborted"
+
+
+def test_risk_map_shows_bug_text_badges_stripes_and_hotspots(tmp_path):
+    import re
+
+    import treemap
+
+    def responder(system_prompt, user_prompt, schema):
+        m = re.search(r"unit: (\S+)", user_prompt)
+        if m and m.group(1) == "is_passing":
+            return {"summary": "b", "hypotheses": [{
+                "line_number": 6, "code_snippet": "return score > 50", "category": "boundary_condition",
+                "title": "A score of exactly 50 fails", "trigger": "is_passing(50)", "expected_behavior": "True",
+                "predicted_actual_behavior": "False", "oracle_basis": "docstring", "oracle_source": "docstring",
+                "confidence": "high", "impact": "i", "suggested_fix": "use >="}]}
+        return {"summary": "ok", "hypotheses": []}
+
+    store = scan_repository(ScanConfig(repo_path=FIXTURE, runs_dir=tmp_path / "runs"), provider=FakeProvider(responder))
+    v = build_run_view(store)
+    data = treemap.layout(v, "light", treemap.ROOT)
+    blk = next(r for r in data["rects"] if r["id"].endswith("::is_passing"))
+    assert blk["desc"] == "A score of exactly 50 fails"                      # the bug is written on the block
+    assert "stripes" in blk["cls"]                                            # not yet proven -> striped
+    texts = [b["text"] for b in blk["badges"]]
+    assert "1 bug" in texts and any(t.endswith("%") for t in texts)
+    assert blk["color"] in treemap.RISK["light"]["fill"]                      # coloured by likely-real score
+    assert data["hotspots"][0]["id"].endswith("::is_passing")                 # top of the hotspot strip
+    folder = next(r for r in data["rects"] if r["kind"] != "unit" and r["id"] == "demo_math")
+    assert "1 bug" in folder["tally"] and folder["accent"] in treemap.RISK["light"]["fill"]
+    assert data["legend"]["title"] == "Likely a real bug" and len(data["legend"]["scale"]) == 5

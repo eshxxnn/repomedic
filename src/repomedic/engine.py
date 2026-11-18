@@ -207,14 +207,18 @@ def scan_repository(
         clone_index = None
     scoring_model = ScoringModel.load(Path(config.runs_dir) / "_calibration.json")
 
-    def has_static_lead(unit_id: str) -> bool:
-        """A fact warning (D64) or repo pattern (D71) points at this function."""
-        if pattern_index is not None and pattern_index.for_unit(unit_id):
-            return True
+    def unit_leads(unit_id: str) -> list[str]:
+        """Whole-repo leads that point at this function: fact warnings (D64) and repo patterns (D71)."""
+        out = [ld.text for ld in pattern_index.for_unit(unit_id)] if pattern_index is not None else []
         unit = snapshot.unit(unit_id)
         cf = facts_index.for_unit(unit) if facts_index is not None else None
         short = unit.qualified_name.split(".")[-1].split("@")[0]
-        return bool(cf and any(f"{short}()" in w for w in cf.warnings))
+        if cf is not None:
+            out += [w for w in cf.warnings if f"{short}()" in w]
+        return out
+
+    def has_static_lead(unit_id: str) -> bool:
+        return bool(unit_leads(unit_id))
 
     cache = (InspectionCache(Path(config.runs_dir) / "_cache" / "inspections")
              if config.use_cache and provider.kind == "real" else None)
@@ -299,6 +303,8 @@ def scan_repository(
                                   "context_included": ctx.included, "context_omitted": ctx.omitted,
                                   "batch_id": ctx.context_id, "batch_size": len(ctx.refs), "batch_ref": ref}
                 rec.context_ids = [ctx.context_id]
+                rec.model_info["leads"] = unit_leads(uid)  # shown on the map and in the detail panel (D75)
+                rec.model_info["copies"] = [cid for cid, _ in copies[:5]]
                 rec.inspection_status, rec.error_reason = "completed", None
                 rec.summary = insp.summary
                 rec.hypothesis_ids = [f.finding_id for f in nf]

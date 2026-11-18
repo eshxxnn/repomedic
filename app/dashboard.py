@@ -185,6 +185,18 @@ def render_detail(uv: UnitView, store: RunStore) -> None:
     if uv.stale_evidence:
         st.warning(f"{uv.stale_evidence} older evidence record(s) were ignored because the code has changed since.")
 
+    leads, copies = treemap.unit_leads(uv), treemap.unit_copies(uv)
+    if leads or copies:
+        with st.container(border=True):
+            st.markdown("**◆ What the whole-repo analysis noticed here**")
+            st.caption("Computed from the entire repository (facts about the class, conventions the rest of the code "
+                       "follows, copied code). Leads to check, not proof; the AI checked them against the code.")
+            for ld in leads:
+                st.markdown(f"- {ld}")
+            if copies:
+                st.markdown("- ⧉ Near-copy of " + ", ".join(f"`{c}`" for c in copies)
+                            + " — copies often drift; a bug here may exist there too.")
+
     lang = u.language if u.language in ("python", "javascript", "typescript", "java", "go", "rust", "c", "cpp") else None
     for n, f in enumerate(sorted(uv.findings, key=lambda x: -(x.score or 0.0)), start=1):  # most likely real first
         icon, label = FINDING_STATUS.get(f.status, ("", f.status))
@@ -349,21 +361,22 @@ def show_run() -> None:
 
     left, right = st.columns([3, 2], gap="large")
     with left:
-        st.markdown("#### Coverage map")
-        st.markdown(" ".join(
-            f"<span style='display:inline-block;padding:1px 7px;margin:2px;border-radius:4px;background:{color};"
-            f"color:{'#0b0b0b' if s in ('S',) or (MODE == 'dark' and s in ('R', 'X')) else ('#52514e' if s == 'U' and MODE == 'light' else '#ffffff')};"
-            f"font-size:12px'><b>{s}</b> {label}</span>"
-            for s, color, label in legend_items(MODE)
-        ), unsafe_allow_html=True)
-        st.caption(" · ".join(f"{s}: {n}" for s, n in view.status_counts.items()) + f"  (one block per selected function/chunk, {len(view.units)} total)")
-        layout = st.radio("Map layout", ["Treemap (sized by lines of code)", "Grid (one row per file)"], horizontal=True,
-                          label_visibility="collapsed", key="map_layout")
+        st.markdown("#### Risk map")
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            layout = st.radio("Map layout", ["Treemap (sized by lines of code)", "Grid (one row per file)"], horizontal=True,
+                              label_visibility="collapsed", key="map_layout")
+        with c2:
+            color_by = st.radio("Colour by", ["Likely real", "Status"], horizontal=True, key="map_color",
+                                help="Likely real: red intensity = how likely the function's top finding is a real bug "
+                                     "(stripes = not yet proven). Status: the original six-status colours.")
         if layout.startswith("Treemap"):
-            st.caption("Click a function to see its details →  ·  click a folder/file name to zoom in  ·  use the path above the map to zoom out.")
+            st.caption(f"{len(view.units)} functions, sized by lines of code · click a function for details → · click a "
+                       "folder/file to zoom in · click a hotspot to jump to it · use the path above the map to zoom out.")
             if ss.get("tm_run") != m.run_id:
                 ss.tm_run, ss.tm_focus = m.run_id, treemap.ROOT
-            picked_unit, zoom_to = treemap.render(view, MODE, ss.tm_focus, ss.selected_unit, key=f"tm-{m.run_id}")
+            picked_unit, zoom_to = treemap.render(view, MODE, ss.tm_focus, ss.selected_unit, key=f"tm-{m.run_id}",
+                                                  color_by="risk" if color_by == "Likely real" else "status")
             if picked_unit and picked_unit != ss.selected_unit:
                 ss.selected_unit = picked_unit
                 st.rerun()
@@ -371,6 +384,12 @@ def show_run() -> None:
                 ss.tm_focus = zoom_to
                 st.rerun()
         else:
+            st.markdown(" ".join(
+                f"<span style='display:inline-block;padding:1px 7px;margin:2px;border-radius:4px;background:{color};"
+                f"color:{'#0b0b0b' if s in ('S',) or (MODE == 'dark' and s in ('R', 'X')) else ('#52514e' if s == 'U' and MODE == 'light' else '#ffffff')};"
+                f"font-size:12px'><b>{s}</b> {label}</span>"
+                for s, color, label in legend_items(MODE)
+            ), unsafe_allow_html=True)
             event = st.plotly_chart(
                 build_figure(view, MODE, ss.selected_unit), key=f"map-{m.run_id}", on_select="rerun",
                 selection_mode="points", width="stretch", config={"displayModeBar": False},

@@ -1132,3 +1132,35 @@ builds every prompt under three different hash seeds and requires identical text
 
 Interview angle: *a score is only a probability once it's calibrated on held-out data. Until then, label it a
 prior and use it for ranking. And if your cache key is a prompt, the prompt builder has to be deterministic.*
+
+## 2026-11-18 — Roadmap step 7: the risk map
+
+### What the owner asked for
+Colour by the new likely-real score; show proven vs unproven; show where the whole-repo leads point; make
+blocks say something (bug text, counts) instead of being empty; make it visually compelling.
+
+### What each visual channel now means
+- **Size:** lines of code (unchanged squarified treemap).
+- **Colour:** how likely the function's top open finding is a real bug, on *one* red ramp of 5 steps. A
+  single hue that gets darker is the standard for "more of something" (a rainbow would imply categories).
+  The 5 colours were checked with a palette validator, not by eye: lightness must rise steadily, neighbouring
+  steps must be distinguishable, and the palest must still stand out from the background (it failed at first;
+  I darkened it). Separate steps were validated for dark mode.
+- **No finding = grey, not green.** Green would read as "safe", and an inspection that found nothing is not
+  a safety claim (a principle the dashboard already followed in its wording).
+- **Texture:** stripes mean "not yet proven"; solid with a ✔ PROVEN badge means RepoMedic ran the code. So
+  proof is never shown by colour alone (colour-blind readers, printouts).
+- **Text in the block:** name, the bug in one plain sentence, and badges (bug count, likely-real %, ◆ leads,
+  ⧉ near-copy). A clean function with a lead shows the lead, so grey blocks can still say something useful.
+- **Hotspots strip:** the five most likely real bugs in the current zoom level, clickable.
+
+### Bugs found by looking at it
+I rendered the dashboard in a real browser (Playwright driving the installed Edge) and checked screenshots in
+light and dark mode. Tests had passed, but looking found three things:
+1. The stripes didn't show anywhere. In CSS, setting `background` (the shorthand) also wipes
+   `background-image`, which is where the stripes live. Setting only `background-color` fixed it.
+2. Code chunks were labelled `<chunk L1-45>`; they now show the file name.
+3. The percentage badges in hotspot chips wrapped onto two lines.
+
+Interview angle: *every visual channel should mean exactly one thing, have a text twin, and the colours
+should be validated, not eyeballed. Then look at the rendered result: tests check data, not pixels.*
