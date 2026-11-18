@@ -811,3 +811,23 @@ nothing proven by running code (RepoMedic: 34).
 (100%) is not trustworthy on its own. The decoys show the judge grades the *code* (it sees a real problem
 nearby) rather than whether the *claim's stated behavior* is true. The comparison with the baseline is still
 fair because both were judged the same way; absolute precision needs the human spot-check or a claim-focused judge.
+
+## 2026-11-17 — Eval v2: an adversarial evaluation (in repomedic-eval)
+
+**What:** the eval harness (separate repo, eshxxnn/repomedic-eval) was rebuilt around one stance: RepoMedic earns
+credit only with evidence; anything vague, unsure, disputed or unverified counts against it. Design and reasons:
+repomedic-eval/docs/V2_DESIGN.md. Highlights:
+- rmeval's own function inventory, so RepoMedic can't define the scale it's scored on;
+- differential replay (fails on the fix's parent, passes on the fix) instead of "passes on the fix";
+- a proof audit of every Proven finding (repeats, function-body removal, no mocking); a false Proven counts twice;
+- claim-first judging (sandbox observation only if audited), prosecutor defect judges, unanimity, duplicates once;
+- planted calibration items; measured judge leniency is subtracted from judge-credited findings;
+- a person reviews the key before it's locked and blind-reviews a sample of judge decisions;
+- baselines: plain prompt, budget-matched prompt, and Claude Code itself with read-only tools;
+- several declared runs per case, a ledger and bug-by-bug version comparison, dev/holdout suites, synthetic bugs,
+  a memory probe for contamination.
+
+**Why:** the first real eval (signalrcore) showed v1 was too lenient (judges accepted 4 of 8 planted false claims;
+"unsure" shrank the denominator). A flattering eval would steer RepoMedic's development the wrong way.
+
+**State:** 19 eval tests pass. signalrcore was upgraded to v2 (v1 material archived) and is being re-scored.
